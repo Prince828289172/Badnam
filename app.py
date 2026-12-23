@@ -1,45 +1,45 @@
 import os
 import json
 import time
-import random
-import string
+import sqlite3
 import secrets
-import hashlib
 import logging
 import threading
-import urllib.request
 from pathlib import Path
 from functools import wraps
-from urllib import request as urlrequest, parse as urlparse, error as urlerror
+from urllib import request as urlrequest, error as urlerror
+
 from flask import Flask, request, render_template_string, jsonify, session, Response
+from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 
 # ==========================================================
-# B9DN9M G9NG ADMIN SERVER — WP-LOOK FB PERSISTENT EDITION
-# Matches WP server UI (cream/tri-color cards, bottom nav,
-# stats grid, task cards, modals) + FB auto-resume runner.
+# PRINCE AURA+ FB DASHBOARD
+# Persistent accounts + task history + central admin panel.
+# Consistent JSON + SQLite storage, SQLite auto-migration,
+# optional thread_id, task scheduler, sending worker,
+# live /api/stats running count, and separate sent vs dry_run_count.
 # ==========================================================
 
-logging.getLogger("urllib3").setLevel(logging.CRITICAL)
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)-7s | %(message)s",
-    datefmt="%H:%M:%S",
-)
-logger = logging.getLogger("fb_wp_ui_server")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+logger = logging.getLogger("prince_aura_fb")
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 UPLOAD_DIR = DATA_DIR / "uploads"
-TOKEN_DIR = DATA_DIR / "tokens"
 STATE_FILE = DATA_DIR / "state.json"
 USERS_FILE = DATA_DIR / "users.json"
-DATA_DIR.mkdir(exist_ok=True)
-UPLOAD_DIR.mkdir(exist_ok=True)
-TOKEN_DIR.mkdir(exist_ok=True)
+SQLITE_FILE = DATA_DIR / "tasks_recovery.sqlite3"
+for folder in (DATA_DIR, UPLOAD_DIR):
+    folder.mkdir(parents=True, exist_ok=True)
 
 app = Flask(__name__)
 app.debug = False
+app.config["MAX_CONTENT_LENGTH"] = 3 * 1024 * 1024
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+if os.environ.get("SESSION_COOKIE_SECURE", "0") == "1":
+    app.config["SESSION_COOKIE_SECURE"] = True
 
 secret_file = DATA_DIR / "flask_secret.key"
 if os.environ.get("FLASK_SECRET_KEY"):
@@ -52,27 +52,225 @@ else:
     app.secret_key = secret
 
 ADMIN_USERNAME = os.environ.get("ADMIN_USER", "ARJUNTHAKUR")
-ADMIN_DISPLAY_NAME = "Server Owner"
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASS", "ARJUNTHAKUR")
-ADMIN_KEY = os.environ.get("ADMIN_KEY", "Rkraja70")
-ADMIN_PANEL_PASS = os.environ.get("ADMIN_PANEL_PASS", "Rkraja7065")
-AUTO_RESUME_ENABLED = os.environ.get("AUTO_RESUME_TASKS", "1") == "1"
-FB_GRAPH_VERSION = os.environ.get("FB_GRAPH_VERSION", "v21.0")
-FB_DRY_RUN = os.environ.get("FB_DRY_RUN", "0") == "1"
-BANNER_URL = os.environ.get("BANNER_URL", "https://i.ibb.co/m5mKsjG2/zk-NBtlym-M6z-X4-Dndr-U.gif")
+ADMIN_PANEL_PASS = os.environ.get("ADMIN_PANEL_PASS", "PRINCE_X_AFFAN")
+ADMIN_DISPLAY_NAME = "PRINCE • SERVER OWNER"
+BANNER_URL = os.environ.get(
+    "BANNER_URL",
+    "https://i.ibb.co/m5mKsjG2/zk-NBtlym-M6z-X4-Dndr-U.gif"
+)
 
-PROCESS_START_TIME = time.time()
-GLOBAL_STATS = {"total_msg_sent": 0}
+# Authorized messaging gateway settings (optional thread_id)
+MESSAGING_WEBHOOK_URL = os.environ.get("MESSAGING_WEBHOOK_URL", "").strip()
+MESSAGING_AUTH_TOKEN = os.environ.get("MESSAGING_AUTH_TOKEN", "").strip()
+FB_DRY_RUN = os.environ.get("FB_DRY_RUN", "1") == "1"
+AUTO_RESUME_ON_STARTUP = os.environ.get("AUTO_RESUME_ON_STARTUP", "1") == "1"
 
 lock = threading.RLock()
-_active_runners = {}
-_runtime_tokens = {}
-_last_save_ts = 0.0
-_SAVE_THROTTLE = 3.0
+PROCESS_START_TIME = time.time()
+ACTIVE_WORKERS = set()
+WORKER_SEMAPHORE = threading.Semaphore(max(1, int(os.environ.get("MAX_CONCURRENT_WORKERS", "4"))))
+RECOVERY_REPORT = {
+    "saved_tasks": [],
+    "incomplete_tasks": [],
+    "missing_txt_tasks": [],
+    "paused_after_restart": [],
+    "scheduled_after_restart": [],
+    "skipped_terminal": [],
+    "recovered_at": "",
+}
+
+SQLITE_EXPECTED_COLUMNS = {
+    "task_id": "TEXT PRIMARY KEY",
+    "owner": "TEXT NOT NULL DEFAULT ''",
+    "thread_id": "TEXT NOT NULL DEFAULT ''",
+    "name_prefix": "TEXT NOT NULL DEFAULT ''",
+    "last_hater_name": "TEXT NOT NULL DEFAULT ''",
+    "time_interval": "INTEGER NOT NULL DEFAULT 10",
+    "filename": "TEXT NOT NULL DEFAULT ''",
+    "message_count": "INTEGER NOT NULL DEFAULT 0",
+    "sent": "INTEGER NOT NULL DEFAULT 0",
+    "dry_run_count": "INTEGER NOT NULL DEFAULT 0",
+    "resume_index": "INTEGER NOT NULL DEFAULT 0",
+    "status": "TEXT NOT NULL DEFAULT 'paused'",
+    "created": "TEXT NOT NULL DEFAULT ''",
+    "run_since": "REAL NOT NULL DEFAULT 0",
+    "next_run_at": "REAL NOT NULL DEFAULT 0",
+    "last_error": "TEXT NOT NULL DEFAULT ''",
+    "incomplete_reasons_json": "TEXT NOT NULL DEFAULT '[]'",
+    "warnings_json": "TEXT NOT NULL DEFAULT '[]'",
+    "missing_txt_file": "INTEGER NOT NULL DEFAULT 0",
+    "updated_at": "REAL NOT NULL DEFAULT 0",
+}
 
 
-def hash_pass(salt, password):
-    return hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
+def atomic_json(path, data):
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def init_sqlite():
+    conn = sqlite3.connect(SQLITE_FILE, timeout=30)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS tasks (
+                task_id TEXT PRIMARY KEY,
+                owner TEXT NOT NULL DEFAULT '',
+                thread_id TEXT NOT NULL DEFAULT '',
+                name_prefix TEXT NOT NULL DEFAULT '',
+                last_hater_name TEXT NOT NULL DEFAULT '',
+                time_interval INTEGER NOT NULL DEFAULT 10,
+                filename TEXT NOT NULL DEFAULT '',
+                message_count INTEGER NOT NULL DEFAULT 0,
+                sent INTEGER NOT NULL DEFAULT 0,
+                dry_run_count INTEGER NOT NULL DEFAULT 0,
+                resume_index INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'paused',
+                created TEXT NOT NULL DEFAULT '',
+                run_since REAL NOT NULL DEFAULT 0,
+                next_run_at REAL NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT '',
+                incomplete_reasons_json TEXT NOT NULL DEFAULT '[]',
+                warnings_json TEXT NOT NULL DEFAULT '[]',
+                missing_txt_file INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL DEFAULT 0
+            )
+        """)
+        existing_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(tasks);").fetchall()
+        }
+        for col, col_def in SQLITE_EXPECTED_COLUMNS.items():
+            if col == "task_id" or col in existing_cols:
+                continue
+            alter_def = col_def.replace("PRIMARY KEY", "").strip()
+            conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} {alter_def};")
+            logger.info("SQLite auto-migration: added column '%s' to tasks", col)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def write_sqlite_tasks_tx(tasks_dict, now):
+    init_sqlite()
+    conn = sqlite3.connect(SQLITE_FILE, timeout=30)
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        existing_ids = {row[0] for row in conn.execute("SELECT task_id FROM tasks").fetchall()}
+        current_ids = set(tasks_dict.keys())
+        for removed_id in existing_ids - current_ids:
+            conn.execute("DELETE FROM tasks WHERE task_id = ?", (removed_id,))
+
+        for tid, t in tasks_dict.items():
+            reasons = list(t.get("incomplete_reasons", []) or [])
+            warnings = list(t.get("warnings", []) or [])
+            missing_txt = 1 if ("missing_upload_file" in reasons or "missing_filename" in reasons) else 0
+            conn.execute("""
+                INSERT INTO tasks (
+                    task_id, owner, thread_id, name_prefix, last_hater_name,
+                    time_interval, filename, message_count, sent, dry_run_count,
+                    resume_index, status, created, run_since, next_run_at,
+                    last_error, incomplete_reasons_json, warnings_json,
+                    missing_txt_file, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    owner=excluded.owner,
+                    thread_id=excluded.thread_id,
+                    name_prefix=excluded.name_prefix,
+                    last_hater_name=excluded.last_hater_name,
+                    time_interval=excluded.time_interval,
+                    filename=excluded.filename,
+                    message_count=excluded.message_count,
+                    sent=excluded.sent,
+                    dry_run_count=excluded.dry_run_count,
+                    resume_index=excluded.resume_index,
+                    status=excluded.status,
+                    created=excluded.created,
+                    run_since=excluded.run_since,
+                    next_run_at=excluded.next_run_at,
+                    last_error=excluded.last_error,
+                    incomplete_reasons_json=excluded.incomplete_reasons_json,
+                    warnings_json=excluded.warnings_json,
+                    missing_txt_file=excluded.missing_txt_file,
+                    updated_at=excluded.updated_at
+            """, (
+                tid,
+                str(t.get("owner", "")),
+                str(t.get("thread_id", "")),
+                str(t.get("name_prefix", "")),
+                str(t.get("last_hater_name", "")),
+                int(t.get("time_interval", 10) or 10),
+                str(t.get("filename", "")),
+                int(t.get("message_count", 0) or 0),
+                int(t.get("sent", 0) or 0),
+                int(t.get("dry_run_count", 0) or 0),
+                int(t.get("resume_index", 0) or 0),
+                str(t.get("status", "paused")),
+                str(t.get("created", "")),
+                float(t.get("run_since", 0) or 0),
+                float(t.get("next_run_at", 0) or 0),
+                str(t.get("last_error", "")),
+                json.dumps(reasons, ensure_ascii=False),
+                json.dumps(warnings, ensure_ascii=False),
+                missing_txt,
+                float(t.get("updated_at", now) or now),
+            ))
+        conn.execute("COMMIT;")
+    except Exception:
+        conn.execute("ROLLBACK;")
+        raise
+    finally:
+        conn.close()
+
+
+def load_tasks_from_sqlite():
+    if not SQLITE_FILE.exists():
+        return {}
+    init_sqlite()
+    conn = sqlite3.connect(SQLITE_FILE, timeout=30)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute("SELECT * FROM tasks").fetchall()
+        out = {}
+        for r in rows:
+            keys = set(r.keys())
+            try:
+                reasons = json.loads(r["incomplete_reasons_json"] or "[]") if "incomplete_reasons_json" in keys else []
+                if not isinstance(reasons, list):
+                    reasons = []
+            except Exception:
+                reasons = []
+            try:
+                warnings = json.loads(r["warnings_json"] or "[]") if "warnings_json" in keys else []
+                if not isinstance(warnings, list):
+                    warnings = []
+            except Exception:
+                warnings = []
+            out[r["task_id"]] = {
+                "owner": r["owner"] if "owner" in keys else "",
+                "thread_id": r["thread_id"] if "thread_id" in keys else "",
+                "name_prefix": r["name_prefix"] if "name_prefix" in keys else "",
+                "last_hater_name": r["last_hater_name"] if "last_hater_name" in keys else "",
+                "time_interval": int(r["time_interval"] or 10) if "time_interval" in keys else 10,
+                "filename": r["filename"] if "filename" in keys else "",
+                "message_count": int(r["message_count"] or 0) if "message_count" in keys else 0,
+                "sent": int(r["sent"] or 0) if "sent" in keys else 0,
+                "dry_run_count": int(r["dry_run_count"] or 0) if "dry_run_count" in keys else 0,
+                "resume_index": int(r["resume_index"] or 0) if "resume_index" in keys else 0,
+                "status": r["status"] if "status" in keys else "paused",
+                "created": r["created"] if "created" in keys else "",
+                "run_since": float(r["run_since"] or 0) if "run_since" in keys else 0.0,
+                "next_run_at": float(r["next_run_at"] or 0) if "next_run_at" in keys else 0.0,
+                "last_error": r["last_error"] if "last_error" in keys else "",
+                "incomplete_reasons": reasons,
+                "warnings": warnings,
+                "missing_txt_file": bool(r["missing_txt_file"]) if "missing_txt_file" in keys else False,
+                "updated_at": float(r["updated_at"] or 0) if "updated_at" in keys else 0.0,
+            }
+        return out
+    finally:
+        conn.close()
 
 
 def load_users():
@@ -82,19 +280,8 @@ def load_users():
             if isinstance(data, dict):
                 return data
         except Exception:
-            pass
-    salt = secrets.token_hex(8)
-    default_users = {
-        ADMIN_USERNAME: {
-            "salt": salt,
-            "pass": hash_pass(salt, ADMIN_PASSWORD),
-            "created": time.time(),
-        }
-    }
-    tmp = USERS_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(default_users, indent=2), encoding="utf-8")
-    os.replace(tmp, USERS_FILE)
-    return default_users
+            logger.exception("Could not read users.json")
+    return {}
 
 
 USERS = load_users()
@@ -102,668 +289,607 @@ USERS = load_users()
 
 def save_users():
     with lock:
-        tmp = USERS_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(USERS, indent=2), encoding="utf-8")
-        os.replace(tmp, USERS_FILE)
+        atomic_json(USERS_FILE, USERS)
 
 
 def ensure_admin_user():
-    salt = secrets.token_hex(8)
-    USERS[ADMIN_USERNAME] = {
-        "salt": salt,
-        "pass": hash_pass(salt, ADMIN_PASSWORD),
-        "created": USERS.get(ADMIN_USERNAME, {}).get("created", time.time()),
-    }
-    save_users()
+    with lock:
+        if ADMIN_USERNAME not in USERS:
+            USERS[ADMIN_USERNAME] = {
+                "password_hash": generate_password_hash(ADMIN_PASSWORD),
+                "created": time.time(),
+                "role": "admin",
+            }
+            save_users()
+        else:
+            USERS[ADMIN_USERNAME].setdefault("role", "admin")
+            USERS[ADMIN_USERNAME].setdefault("created", time.time())
+            save_users()
 
 
 ensure_admin_user()
 
 
-def _task_uptime(task):
-    acc = float(task.get("uptime_acc", 0) or 0)
-    run_since = float(task.get("run_since") or 0)
-    if run_since:
-        acc += max(0.0, time.time() - run_since)
-    return int(acc)
+def validate_task_record(task_id, task):
+    reasons = []
+    filename = str(task.get("filename", "") or "").strip()
+    msg_count = int(task.get("message_count", 0) or 0)
+    resume_idx = int(task.get("resume_index", 0) or 0)
+    sent_count = int(task.get("sent", 0) or 0)
+    dry_run_count = int(task.get("dry_run_count", 0) or 0)
+
+    # thread_id is genuinely optional; never blocks recovery or marks incomplete.
+    if not filename:
+        reasons.append("missing_filename")
+    else:
+        file_path = UPLOAD_DIR / Path(filename).name
+        if not file_path.exists() or not file_path.is_file():
+            reasons.append("missing_upload_file")
+    if msg_count <= 0:
+        reasons.append("empty_message_lines")
+    if resume_idx < 0 or sent_count < 0 or dry_run_count < 0:
+        reasons.append("invalid_progress_counters")
+    if msg_count > 0 and resume_idx > msg_count:
+        reasons.append("resume_index_out_of_bounds")
+    return reasons
 
 
-def format_uptime_long(sec):
-    sec = int(max(0, sec))
-    d = sec // 86400
-    h = (sec % 86400) // 3600
-    m = (sec % 3600) // 60
-    s = sec % 60
-    parts = []
-    if d > 0:
-        parts.append(f"{d} DAY'S")
-    if h > 0:
-        parts.append(f"{h} HOURS")
-    if m > 0:
-        parts.append(f"{m} MINUTES")
-    parts.append(f"{s} SECONDS")
-    return " ".join(parts)
+def compute_task_warnings(task):
+    warnings = []
+    if not str(task.get("thread_id", "") or "").strip():
+        warnings.append("thread_id_optional_unset")
+    return warnings
 
 
-def empty_tasks_state():
-    return {"tasks": {}}
+def _merge_task_records(json_task, sql_task):
+    if not sql_task:
+        return dict(json_task)
+    if not json_task:
+        return dict(sql_task)
+
+    j_upd = float(json_task.get("updated_at", 0) or 0)
+    s_upd = float(sql_task.get("updated_at", 0) or 0)
+    primary = dict(sql_task if s_upd > j_upd else json_task)
+    secondary = dict(json_task if s_upd > j_upd else sql_task)
+
+    for k, v in secondary.items():
+        if primary.get(k) in (None, "", []):
+            primary[k] = v
+
+    j_status = str(json_task.get("status", "") or "").lower()
+    s_status = str(sql_task.get("status", "") or "").lower()
+    if "archived" in (j_status, s_status):
+        primary["status"] = "archived"
+    elif "completed" in (j_status, s_status):
+        primary["status"] = "completed"
+
+    primary["sent"] = max(int(json_task.get("sent", 0) or 0), int(sql_task.get("sent", 0) or 0))
+    primary["dry_run_count"] = max(int(json_task.get("dry_run_count", 0) or 0), int(sql_task.get("dry_run_count", 0) or 0))
+    primary["resume_index"] = max(int(json_task.get("resume_index", 0) or 0), int(sql_task.get("resume_index", 0) or 0))
+    primary["message_count"] = max(int(json_task.get("message_count", 0) or 0), int(sql_task.get("message_count", 0) or 0))
+    primary["updated_at"] = max(j_upd, s_upd)
+    return primary
 
 
-def load_tasks_state():
-    if not STATE_FILE.exists():
-        return empty_tasks_state()
-    try:
-        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return empty_tasks_state()
-        data.setdefault("tasks", {})
-        for task in data["tasks"].values():
-            status = (task.get("status") or "").lower()
-            run_since = float(task.get("run_since") or 0)
-            saved_at = float(task.get("saved_at") or run_since or time.time())
-            if run_since:
-                task["uptime_acc"] = float(task.get("uptime_acc", 0) or 0) + max(0.0, saved_at - run_since)
-                task["run_since"] = 0
-            if status == "archived":
-                task["status"] = "archived"
-            elif AUTO_RESUME_ENABLED and status in ("running", "queued", "paused_after_restart", "retry_wait", "waiting_token"):
-                task["status"] = "queued"
-                task["restored_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        return data
-    except (OSError, json.JSONDecodeError):
-        backup = DATA_DIR / f"state_corrupt_{int(time.time())}.json"
-        try:
-            STATE_FILE.replace(backup)
-        except OSError:
-            pass
-        return empty_tasks_state()
-
-
-tasks_state = load_tasks_state()
-
-
-def save_tasks_state(force=False):
-    global _last_save_ts
-    with lock:
+def persist_tasks_locked(now=None):
+    if now is None:
         now = time.time()
-        if not force and (now - _last_save_ts) < _SAVE_THROTTLE:
-            return
-        _last_save_ts = now
-        for task in tasks_state.get("tasks", {}).values():
-            task["saved_at"] = now
-        tmp = STATE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(tasks_state, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, STATE_FILE)
+    tasks_dict = tasks_state.get("tasks", {})
+    for tid, t in tasks_dict.items():
+        reasons = validate_task_record(tid, t)
+        t["incomplete_reasons"] = reasons
+        t["warnings"] = compute_task_warnings(t)
+        t["missing_txt_file"] = ("missing_upload_file" in reasons or "missing_filename" in reasons)
+        t["updated_at"] = now
+    write_sqlite_tasks_tx(tasks_dict, now)
+    atomic_json(STATE_FILE, tasks_state)
 
 
-save_tasks_state(force=True)
+def build_recovery_report(tasks_dict):
+    saved_tasks = []
+    incomplete_tasks = []
+    missing_txt_tasks = []
+    paused_after_restart = []
+    scheduled_after_restart = []
+    skipped_terminal = []
+
+    for tid, t in tasks_dict.items():
+        reasons = list(t.get("incomplete_reasons", []) or [])
+        warnings = list(t.get("warnings", []) or [])
+        missing_txt = bool(t.get("missing_txt_file")) or ("missing_upload_file" in reasons or "missing_filename" in reasons)
+        status = str(t.get("status", "paused") or "paused").lower()
+        entry = {
+            "task_id": tid,
+            "owner": t.get("owner", ""),
+            "thread_id": t.get("thread_id", ""),
+            "filename": t.get("filename", ""),
+            "status": status,
+            "message_count": int(t.get("message_count", 0) or 0),
+            "sent": int(t.get("sent", 0) or 0),
+            "dry_run_count": int(t.get("dry_run_count", 0) or 0),
+            "resume_index": int(t.get("resume_index", 0) or 0),
+            "reasons": reasons,
+            "warnings": warnings,
+        }
+        saved_tasks.append(entry)
+        if missing_txt:
+            missing_txt_tasks.append(entry)
+        if status in ("archived", "completed"):
+            skipped_terminal.append(entry)
+        elif reasons or status == "incomplete_record":
+            incomplete_tasks.append(entry)
+        elif status in ("scheduled", "queued"):
+            scheduled_after_restart.append(entry)
+        else:
+            paused_after_restart.append(entry)
+
+    return {
+        "saved_tasks": saved_tasks,
+        "incomplete_tasks": incomplete_tasks,
+        "missing_txt_tasks": missing_txt_tasks,
+        "paused_after_restart": paused_after_restart,
+        "scheduled_after_restart": scheduled_after_restart,
+        "skipped_terminal": skipped_terminal,
+        "recovered_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
 
 
-def _save_task_tokens(task_id, tokens, persist=False):
-    clean = [t.strip() for t in tokens if t and t.strip()]
+def load_state():
+    json_tasks = {}
+    if STATE_FILE.exists():
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("tasks"), dict):
+                json_tasks = data["tasks"]
+            else:
+                logger.warning("state.json format invalid; falling back to SQLite")
+        except Exception:
+            backup = DATA_DIR / f"state_corrupt_{int(time.time())}.json"
+            try:
+                os.replace(STATE_FILE, backup)
+            except OSError:
+                pass
+            logger.exception("Could not read state.json; backed up and falling back to SQLite")
+
+    sql_tasks = load_tasks_from_sqlite()
+    all_ids = list(dict.fromkeys(list(json_tasks.keys()) + list(sql_tasks.keys())))
+
+    merged_tasks = {}
+    now = time.time()
+    for tid in all_ids:
+        task = _merge_task_records(json_tasks.get(tid), sql_tasks.get(tid))
+        status = str(task.get("status", "paused") or "paused").lower()
+        reasons = validate_task_record(tid, task)
+        task["incomplete_reasons"] = reasons
+        task["warnings"] = compute_task_warnings(task)
+        task["missing_txt_file"] = ("missing_upload_file" in reasons or "missing_filename" in reasons)
+        task["run_since"] = 0
+
+        # Never mark tasks as running on restart.
+        if status in ("archived", "completed"):
+            task["status"] = status
+        elif reasons or status == "incomplete_record":
+            task["status"] = "incomplete_record"
+            task["last_error"] = "Incomplete record: " + ", ".join(reasons) if reasons else "Incomplete record"
+        elif status == "paused":
+            task["status"] = "paused"
+        elif AUTO_RESUME_ON_STARTUP and status in ("scheduled", "queued", "running", "paused_after_restart"):
+            task["status"] = "scheduled"
+            task["next_run_at"] = now
+        else:
+            task["status"] = "paused_after_restart"
+
+        merged_tasks[tid] = task
+
+    report = build_recovery_report(merged_tasks)
+    RECOVERY_REPORT.clear()
+    RECOVERY_REPORT.update(report)
+
+    logger.info(
+        "Startup recovery complete: saved=%d, scheduled=%d, paused_after_restart=%d, incomplete=%d, missing_txt=%d, terminal=%d",
+        len(report["saved_tasks"]),
+        len(report["scheduled_after_restart"]),
+        len(report["paused_after_restart"]),
+        len(report["incomplete_tasks"]),
+        len(report["missing_txt_tasks"]),
+        len(report["skipped_terminal"]),
+    )
+    return {"tasks": merged_tasks}
+
+
+tasks_state = load_state()
+
+
+def save_state():
     with lock:
-        _runtime_tokens[task_id] = clean
-    tfile = TOKEN_DIR / f"{task_id}.tokens"
-    if persist and clean:
-        tmp = tfile.with_suffix(".tmp")
-        tmp.write_text("\n".join(clean), encoding="utf-8")
-        os.replace(tmp, tfile)
+        persist_tasks_locked(time.time())
+        RECOVERY_REPORT.clear()
+        RECOVERY_REPORT.update(build_recovery_report(tasks_state.get("tasks", {})))
 
 
-def _load_task_tokens(task_id):
-    with lock:
-        mem = list(_runtime_tokens.get(task_id) or [])
-    if mem:
-        return mem
-    tfile = TOKEN_DIR / f"{task_id}.tokens"
-    if tfile.exists():
-        toks = [ln.strip() for ln in tfile.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
-        if toks:
-            with lock:
-                _runtime_tokens[task_id] = toks
-            return toks
-    return []
+save_state()
 
 
-def _read_task_lines(task):
-    fname = task.get("filename", "")
+def read_task_lines(task):
+    fname = str(task.get("filename", "") or "").strip()
     if not fname:
         return []
-    path = UPLOAD_DIR / fname
-    if not path.exists():
+    path = UPLOAD_DIR / Path(fname).name
+    if not path.exists() or not path.is_file():
         return []
-    return [ln.strip() for ln in path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+    return [line.strip() for line in path.read_text(encoding="utf-8", errors="ignore").splitlines() if line.strip()]
 
 
-def send_fb_message(thread_id, message_text, token):
-    if FB_DRY_RUN:
+def dispatch_authorized_message(task_id, task, message_text):
+    """Authorized messaging service hook. Uses dry-run if no webhook URL is configured."""
+    if FB_DRY_RUN or not MESSAGING_WEBHOOK_URL:
         return True, "DRY_RUN_OK"
-    if not token:
-        return False, "NO_TOKEN"
-    url = f"https://graph.facebook.com/{FB_GRAPH_VERSION}/me/messages?access_token={urlparse.quote(token)}"
     payload = json.dumps({
-        "recipient": {"id": str(thread_id)},
-        "message": {"text": message_text},
+        "task_id": task_id,
+        "owner": task.get("owner", ""),
+        "thread_id": task.get("thread_id", "") or None,
+        "message": message_text,
     }).encode("utf-8")
-    req = urlrequest.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+    headers = {"Content-Type": "application/json"}
+    if MESSAGING_AUTH_TOKEN:
+        headers["Authorization"] = f"Bearer {MESSAGING_AUTH_TOKEN}"
+    req = urlrequest.Request(MESSAGING_WEBHOOK_URL, data=payload, headers=headers, method="POST")
     try:
         with urlrequest.urlopen(req, timeout=15) as resp:
-            body = resp.read().decode("utf-8", errors="ignore")
-            return 200 <= resp.status < 300, body
+            body = resp.read().decode("utf-8", errors="ignore")[:200]
+            return 200 <= resp.status < 300, body or "OK"
     except urlerror.HTTPError as e:
-        return False, f"HTTP_{e.code}: {e.read().decode('utf-8', errors='ignore')[:200]}"
+        return False, f"HTTP_{e.code}: {e.read().decode('utf-8', errors='ignore')[:160]}"
     except Exception as e:
-        return False, str(e)
+        return False, str(e)[:160]
 
 
-def run_task_worker(task_id):
-    run_token = f"{time.time_ns()}-{random.randint(1000, 9999)}"
-    with lock:
-        task = tasks_state["tasks"].get(task_id)
-        if not task or task.get("status") == "archived":
-            return
-        _active_runners[task_id] = run_token
-        task["status"] = "running"
-        task["run_since"] = time.time()
-        task["last_error"] = ""
-        save_tasks_state(force=True)
+def sending_worker(task_id):
+    if not WORKER_SEMAPHORE.acquire(blocking=False):
+        with lock:
+            t = tasks_state["tasks"].get(task_id)
+            if t and t.get("status") not in ("archived", "completed", "paused"):
+                t["status"] = "scheduled"
+                t["next_run_at"] = time.time() + 2
+                save_state()
+        return
 
     try:
-        while True:
+        with lock:
+            task = tasks_state["tasks"].get(task_id)
+            if not task or task.get("status") in ("archived", "completed", "paused"):
+                return
+            reasons = validate_task_record(task_id, task)
+            if reasons:
+                task["incomplete_reasons"] = reasons
+                task["missing_txt_file"] = ("missing_upload_file" in reasons or "missing_filename" in reasons)
+                task["status"] = "incomplete_record"
+                task["run_since"] = 0
+                task["last_error"] = "Incomplete record: " + ", ".join(reasons)
+                save_state()
+                return
+            task["status"] = "running"
+            task["run_since"] = time.time()
+            task["last_error"] = ""
+            snapshot = dict(task)
+            save_state()
+
+        lines = read_task_lines(snapshot)
+        if not lines:
             with lock:
-                task = tasks_state["tasks"].get(task_id)
-                if not task or _active_runners.get(task_id) != run_token:
-                    return
-                if task.get("status") == "archived":
-                    task["run_since"] = 0
-                    save_tasks_state(force=True)
-                    return
-                interval = max(1, int(task.get("time_interval", 5)))
-                resume_idx = int(task.get("resume_index", 0) or 0)
-                prefix = (task.get("name_prefix") or "").strip()
-                last_prefix = (task.get("last_hater_name") or "").strip()
-                thread_id = (task.get("thread_id") or "").strip()
-                snapshot = dict(task)
+                t = tasks_state["tasks"].get(task_id)
+                if t and t.get("status") not in ("archived", "completed", "paused"):
+                    t["status"] = "incomplete_record"
+                    t["incomplete_reasons"] = ["empty_message_lines"]
+                    t["run_since"] = 0
+                    save_state()
+            return
 
-            lines = _read_task_lines(snapshot)
-            if not lines:
-                time.sleep(interval)
-                continue
-            if resume_idx >= len(lines):
-                resume_idx = 0
+        resume_idx = int(snapshot.get("resume_index", 0) or 0)
+        if resume_idx >= len(lines):
+            resume_idx = 0
 
-            tokens = _load_task_tokens(task_id)
-            parts = [p for p in (prefix, lines[resume_idx], last_prefix) if p]
-            msg_text = " ".join(parts)
+        prefix = str(snapshot.get("name_prefix", "") or "").strip()
+        suffix = str(snapshot.get("last_hater_name", "") or "").strip()
+        msg_text = " ".join(p for p in (prefix, lines[resume_idx], suffix) if p)
+        interval = max(1, min(int(snapshot.get("time_interval", 10) or 10), 86400))
 
-            sent_ok = False
-            last_err = "NO_TOKEN"
-            token_pool = tokens or ([""] if FB_DRY_RUN else [])
-            if token_pool:
-                for attempt in range(3):
-                    tok = token_pool[(resume_idx + attempt) % len(token_pool)]
-                    ok, info = send_fb_message(thread_id, msg_text, tok)
-                    if ok:
-                        sent_ok = True
-                        break
-                    last_err = info
-                    time.sleep(2 * (attempt + 1))
+        ok, info = dispatch_authorized_message(task_id, snapshot, msg_text)
+        now = time.time()
 
-            with lock:
-                task = tasks_state["tasks"].get(task_id)
-                if not task or _active_runners.get(task_id) != run_token or task.get("status") == "archived":
-                    return
-                if sent_ok:
-                    task["sent"] = int(task.get("sent", 0) or 0) + 1
-                    task["resume_index"] = resume_idx + 1
-                    task["last_error"] = ""
-                    task["next_message_time"] = time.time() + interval
-                    GLOBAL_STATS["total_msg_sent"] += 1
-                    save_tasks_state(force=False)
+        with lock:
+            t = tasks_state["tasks"].get(task_id)
+            if not t:
+                return
+            t["run_since"] = 0
+            if t.get("status") in ("archived", "completed", "paused"):
+                save_state()
+                return
+            if ok and info == "DRY_RUN_OK":
+                # Dry-run never increments real sent counter or consumes resume_index.
+                t["dry_run_count"] = int(t.get("dry_run_count", 0) or 0) + 1
+                t["status"] = "scheduled"
+                t["next_run_at"] = now + interval
+                t["last_error"] = "Dry-run only: no message delivered."
+            elif ok:
+                t["sent"] = int(t.get("sent", 0) or 0) + 1
+                next_idx = resume_idx + 1
+                if next_idx >= len(lines):
+                    t["resume_index"] = len(lines)
+                    t["status"] = "completed"
+                    t["next_run_at"] = 0
+                    t["last_error"] = ""
                 else:
-                    task["last_error"] = last_err
-                    task["status"] = "waiting_token" if not tokens else "retry_wait"
-                    save_tasks_state(force=True)
-
-            time.sleep(interval if sent_ok else max(interval, 10))
+                    t["resume_index"] = next_idx
+                    t["status"] = "scheduled"
+                    t["next_run_at"] = now + interval
+                    t["last_error"] = ""
+            else:
+                t["status"] = "scheduled"
+                t["next_run_at"] = now + max(interval, 15)
+                t["last_error"] = f"Dispatch retry: {info}"
+            save_state()
     finally:
         with lock:
-            if _active_runners.get(task_id) == run_token:
-                _active_runners.pop(task_id, None)
-                task = tasks_state["tasks"].get(task_id)
-                if task and task.get("run_since"):
-                    task["uptime_acc"] = float(_task_uptime(task))
-                    task["run_since"] = 0
-                    save_tasks_state(force=True)
+            ACTIVE_WORKERS.discard(task_id)
+        WORKER_SEMAPHORE.release()
 
 
-def start_task_thread(task_id):
-    with lock:
-        task = tasks_state["tasks"].get(task_id)
-        if not task or task.get("status") == "archived":
-            return
-        if task_id in _active_runners:
-            return
-        task["status"] = "queued"
-    threading.Thread(target=run_task_worker, args=(task_id,), daemon=True).start()
-
-
-def resume_tasks_on_startup():
-    time.sleep(3)
-    if not AUTO_RESUME_ENABLED:
-        return
-    with lock:
-        task_ids = [
-            tid for tid, t in tasks_state.get("tasks", {}).items()
-            if (t.get("status") or "").lower() in ("queued", "running", "paused_after_restart", "retry_wait", "waiting_token")
-        ]
-    for tid in task_ids:
-        start_task_thread(tid)
-
-
-def heartbeat_worker():
+def task_scheduler_worker():
     while True:
-        time.sleep(60)
         try:
+            now = time.time()
+            due_ids = []
             with lock:
-                if tasks_state.get("tasks"):
-                    save_tasks_state(force=True)
-        except Exception as e:
-            logger.warning(f"HEARTBEAT ERROR: {e}")
+                for tid, t in tasks_state.get("tasks", {}).items():
+                    if tid in ACTIVE_WORKERS:
+                        continue
+                    status = str(t.get("status", "paused") or "paused").lower()
+                    if status in ("archived", "completed", "paused", "incomplete_record"):
+                        continue
+                    if status == "queued":
+                        t["status"] = "scheduled"
+                        t["next_run_at"] = now
+                    next_run = float(t.get("next_run_at", 0) or 0)
+                    if next_run <= now:
+                        ACTIVE_WORKERS.add(tid)
+                        due_ids.append(tid)
+
+            for tid in due_ids:
+                threading.Thread(target=sending_worker, args=(tid,), daemon=True).start()
+        except Exception:
+            logger.exception("Task scheduler tick error")
+        time.sleep(2)
 
 
-def _is_admin():
-    u = session.get("user")
-    return u == ADMIN_USERNAME or bool(session.get("is_admin"))
+def is_admin():
+    username = session.get("user")
+    return bool(username and USERS.get(username, {}).get("role") == "admin")
 
 
-def login_required_api(fn):
+def login_required(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        if not session.get("user"):
-            return jsonify({"error": "UNAUTHORIZED", "login": True}), 401
+        if not session.get("user") or session["user"] not in USERS:
+            return jsonify({"error": "Please login first", "login": True}), 401
         return fn(*args, **kwargs)
     return wrapper
 
 
-LOGIN_TEMPLATE = r"""<!DOCTYPE html>
+def task_view(task_id, task):
+    reasons = list(task.get("incomplete_reasons", []) or [])
+    warnings = list(task.get("warnings", []) or [])
+    active_worker = task_id in ACTIVE_WORKERS
+    return {
+        "task_id": task_id,
+        "owner": task.get("owner", ""),
+        "thread_id": task.get("thread_id", ""),
+        "message_count": int(task.get("message_count", 0) or 0),
+        "sent": int(task.get("sent", 0) or 0),
+        "dry_run_count": int(task.get("dry_run_count", 0) or 0),
+        "resume_index": int(task.get("resume_index", 0) or 0),
+        "time_interval": int(task.get("time_interval", 10) or 10),
+        "next_run_at": float(task.get("next_run_at", 0) or 0),
+        "status": "running" if active_worker else task.get("status", "paused"),
+        "is_worker_active": active_worker,
+        "created": task.get("created", ""),
+        "filename": task.get("filename", ""),
+        "last_error": task.get("last_error", ""),
+        "incomplete_reasons": reasons,
+        "warnings": warnings,
+        "missing_txt_file": bool(task.get("missing_txt_file")) or ("missing_upload_file" in reasons or "missing_filename" in reasons),
+    }
+
+
+LOGIN_TEMPLATE = r"""<!doctype html>
 <html lang="en"><head>
-<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<meta name="robots" content="noindex, nofollow, noarchive">
-<title>Login — Server Panel</title>
-<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PRINCE AURA+ • Login</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
-<script src="https://code.jquery.com/jquery-3.6.0.min.js"></script>
 <style>
-* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-body {
-  min-height: 100vh; margin: 0; display: flex; align-items: center; justify-content: center;
-  background: #FFF8DC; font-family: 'Inter', sans-serif; padding: 20px; text-transform: uppercase;
-}
-.login-card {
-  width: 100%; max-width: 420px; background: #FFFDF0; border: 4px solid #00008B;
-  border-radius: 26px; overflow: hidden; box-shadow: 0 30px 70px rgba(0,0,0,.25);
-}
-.login-banner { width: 100%; border-bottom: 4px solid #006400; background: #FFF8DC; }
-.login-banner img { width: 100%; max-height: 220px; object-fit: cover; display: block; }
-.login-content { padding: 28px 32px 34px; }
-.login-title { text-align: center; font-weight: 900; font-size: 24px; letter-spacing: 2px; color: #8B0000; }
-.login-sub { text-align: center; font-size: 10px; margin-bottom: 20px; letter-spacing: 2px; font-weight: 800; color: #006400; }
-.field-label { display: block; font-size: 10px; font-weight: 900; color: #00008B; margin-bottom: 6px; }
-.form-control { background: #FFFDF0 !important; border: 3px solid #006400 !important; color: #0d2b14 !important; border-radius: 14px; padding: 12px 14px 12px 42px; font-size: 13px; }
-.input-ico { position: relative; margin-bottom: 12px; }
-.input-ico i { position: absolute; left: 15px; top: 50%; transform: translateY(-50%); color: #5a7a5e; }
-.btn-neon { width: 100%; border: 3px solid #006400; border-radius: 999px; padding: 12px; background: #006400; color: #fff; font-weight: 800; font-size: 13px; margin-top: 6px; }
-.btn-admin { width: 100%; border: 3px solid #8B0000; border-radius: 999px; padding: 11px; background: #8B0000; color: #fff; font-weight: 800; font-size: 12px; margin-top: 8px; }
-.switch-link { text-align: center; margin-top: 16px; font-size: 12px; color: #5a7a5e; font-weight: 700; }
-.switch-link a { color: #8B0000; font-weight: 900; cursor: pointer; text-decoration: none; }
-.err-box { display: none; background: #FFEBEE; border: 3px solid #8B0000; color: #8B0000; border-radius: 12px; padding: 10px; font-size: 12px; font-weight: 800; margin-bottom: 12px; text-align: center; }
-</style></head><body>
-<div class="login-card">
-  <div class="login-banner"><img src="/api/banner" alt="Banner"></div>
-  <div class="login-content">
-    <div class="login-title">FB SERVER PANEL</div>
-    <div class="login-sub">⚡ AUTO-RESUME • PERSISTENT RUNNER ⚡</div>
-    <div class="err-box" id="errBox"></div>
-    <form id="loginForm">
-      <label class="field-label">Username</label>
-      <div class="input-ico"><i class="fas fa-user"></i><input type="text" class="form-control" id="l_user" placeholder="ENTER USERNAME" required></div>
-      <label class="field-label">Password</label>
-      <div class="input-ico"><i class="fas fa-lock"></i><input type="password" class="form-control" id="l_pass" placeholder="ENTER PASSWORD" required></div>
-      <button type="submit" class="btn-neon"><i class="fas fa-sign-in-alt me-2"></i>Login</button>
-    </form>
-    <form id="adminForm" class="mt-2">
-      <div class="input-ico"><i class="fas fa-shield-alt"></i><input type="password" class="form-control" id="a_key" placeholder="ADMIN KEY"></div>
-      <button type="submit" class="btn-admin"><i class="fas fa-crown me-2"></i>Admin Key Login</button>
-    </form>
-    <form id="regForm" style="display:none;">
-      <label class="field-label">New Username</label>
-      <div class="input-ico"><i class="fas fa-user-plus"></i><input type="text" class="form-control" id="r_user" placeholder="ENTER USERNAME"></div>
-      <label class="field-label">Password (min 8 chars)</label>
-      <div class="input-ico"><i class="fas fa-lock"></i><input type="password" class="form-control" id="r_pass" placeholder="PASSWORD"></div>
-      <label class="field-label">Access Key</label>
-      <div class="input-ico"><i class="fas fa-key"></i><input type="text" class="form-control" id="r_key" placeholder="ACCESS KEY"></div>
-      <button type="submit" class="btn-neon"><i class="fas fa-user-plus me-2"></i>Create Account</button>
-    </form>
-    <div class="switch-link" id="swLogin">New here? <a onclick="showReg()">Create Account</a></div>
-    <div class="switch-link" id="swReg" style="display:none;">Have an account? <a onclick="showLogin()">Login</a></div>
-  </div>
-</div>
-<script>
-function showErr(m){ $('#errBox').text(m).fadeIn(200); }
-function showReg(){ $('#loginForm,#adminForm,#swLogin').hide(); $('#regForm,#swReg').show(); $('#errBox').hide(); }
-function showLogin(){ $('#regForm,#swReg').hide(); $('#loginForm,#adminForm,#swLogin').show(); $('#errBox').hide(); }
-$('#loginForm').submit(function(e){
-  e.preventDefault();
-  $.post('/api/login', { username: $('#l_user').val().trim(), password: $('#l_pass').val() })
-    .done(function(){ location.reload(); })
-    .fail(function(x){ showErr((x.responseJSON && x.responseJSON.error) || 'LOGIN FAILED'); });
-});
-$('#adminForm').submit(function(e){
-  e.preventDefault();
-  $.post('/api/admin_login', { admin_key: $('#a_key').val() })
-    .done(function(){ location.reload(); })
-    .fail(function(x){ showErr((x.responseJSON && x.responseJSON.error) || 'INVALID ADMIN KEY'); });
-});
-$('#regForm').submit(function(e){
-  e.preventDefault();
-  $.post('/api/register', { username: $('#r_user').val().trim(), password: $('#r_pass').val(), access_key: $('#r_key').val().trim() })
-    .done(function(r){ showErr(r.message || 'CREATED! LOGGING IN...'); setTimeout(function(){ location.reload(); }, 900); })
-    .fail(function(x){ showErr((x.responseJSON && x.responseJSON.error) || 'REGISTER FAILED'); });
-});
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(circle at 20% 10%,#32105e 0,transparent 35%),radial-gradient(circle at 90% 90%,#082c55 0,transparent 35%),#050611;color:#f5f2ff;font-family:Inter,sans-serif}
+.card{width:min(100%,420px);padding:25px;border:1px solid #9b4dff;border-radius:25px;background:linear-gradient(145deg,rgba(26,17,49,.96),rgba(8,14,31,.97));box-shadow:0 0 35px #812cff55, inset 0 0 25px #6c28aa18}
+.logo{height:150px;border-radius:17px;overflow:hidden;border:1px solid #9d5cff;margin-bottom:20px;background:#101020}.logo img{width:100%;height:100%;object-fit:cover}
+h1{text-align:center;font-size:23px;letter-spacing:2px;margin:5px 0;color:#fff;text-shadow:0 0 16px #a34dff}.sub{text-align:center;color:#a9a2c5;font-size:10px;letter-spacing:3px;margin-bottom:22px;font-weight:800}
+label{display:block;font-size:10px;font-weight:900;letter-spacing:1px;color:#bca6ff;margin:12px 0 6px}
+input{width:100%;padding:13px 14px;border-radius:12px;border:1px solid #583b85;background:#090b19;color:#fff;outline:none}input:focus{border-color:#bd75ff;box-shadow:0 0 13px #9b4dff55}
+button{width:100%;padding:13px;border:0;border-radius:12px;background:linear-gradient(100deg,#7929d8,#2869d9);color:white;font-weight:900;letter-spacing:1px;margin-top:13px;box-shadow:0 5px 20px #6e37d955}
+.alt{background:transparent;border:1px solid #784bb0}.switch{text-align:center;color:#aaa2c5;font-size:12px;margin-top:17px}.switch a{color:#d6a4ff;font-weight:900;cursor:pointer}.err{display:none;padding:10px;border:1px solid #ff547b;border-radius:10px;color:#ff9bb1;font-size:11px;text-align:center;margin-bottom:10px}
+</style></head><body><div class="card">
+<div class="logo"><img src="/api/banner" alt="PRINCE AURA+"></div>
+<h1>PRINCE AURA+</h1><div class="sub">SECURE SERVER ACCESS</div><div class="err" id="err"></div>
+<form id="login"><label>USERNAME</label><input id="lu" autocomplete="username" required><label>PASSWORD</label><input id="lp" type="password" autocomplete="current-password" required><button>LOGIN TO DASHBOARD</button></form>
+<form id="adminKey"><label>ADMIN PASSWORD</label><input id="ak" type="password" placeholder="PRINCE_X_AFFAN"><button class="alt">OPEN ADMIN PANEL</button></form>
+<form id="register" style="display:none"><label>NEW USERNAME</label><input id="ru"><label>PASSWORD (MIN 8)</label><input id="rp" type="password"><button>CREATE ACCOUNT</button></form>
+<div class="switch" id="s1">NEW USER? <a onclick="reg()">CREATE ACCOUNT</a></div><div class="switch" id="s2" style="display:none">ALREADY REGISTERED? <a onclick="log()">LOGIN</a></div>
+</div><script>
+const err=m=>{let e=document.getElementById('err');e.textContent=m;e.style.display='block'};
+function reg(){login.style.display=adminKey.style.display=s1.style.display='none';register.style.display=s2.style.display='block';err('')}
+function log(){register.style.display=s2.style.display='none';login.style.display=adminKey.style.display=s1.style.display='block';err('')}
+login.onsubmit=async e=>{e.preventDefault();let d=new URLSearchParams({username:lu.value.trim(),password:lp.value});let r=await fetch('/api/login',{method:'POST',body:d});let j=await r.json();if(r.ok)location.href='/';else err(j.error||'LOGIN FAILED')};
+adminKey.onsubmit=async e=>{e.preventDefault();let r=await fetch('/api/admin_login',{method:'POST',body:new URLSearchParams({admin_password:ak.value})});let j=await r.json();if(r.ok)location.href='/';else err(j.error||'INVALID PASSWORD')};
+register.onsubmit=async e=>{e.preventDefault();let r=await fetch('/api/register',{method:'POST',body:new URLSearchParams({username:ru.value.trim(),password:rp.value})});let j=await r.json();if(r.ok)location.href='/';else err(j.error||'REGISTER FAILED')};
 </script></body></html>"""
 
 
-HTML_TEMPLATE = r"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<meta name="robots" content="noindex, nofollow, noarchive">
-<title>Server Panel</title>
-<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+DASHBOARD_TEMPLATE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PRINCE AURA+ Dashboard</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
-<script src="https://code.jquery.com/jquery-3.6.0.min.js"></script>
 <style>
-* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
-body { background: #FFF8DC; color: #0d2b14; font-family: 'Inter', sans-serif; display: flex; flex-direction: column; text-transform: uppercase; }
-.app-container {
-  flex: 1; overflow-y: auto; padding: 16px 14px 92px 14px; background: #FFF8DC;
-  border-top: 4px solid #8B0000; border-bottom: 4px solid #006400; border-left: 4px solid #00008B; border-right: 4px solid #8B0000;
-}
-.bottom-nav {
-  position: fixed; bottom: 0; left: 0; right: 0; height: 72px; background: #FFF8DC;
-  border-top: 4px solid #8B0000; border-bottom: 4px solid #006400; border-left: 4px solid #00008B; border-right: 4px solid #8B0000;
-  display: flex; align-items: center; justify-content: space-around; z-index: 1000;
-}
-.nav-item { display: flex; flex-direction: column; align-items: center; gap: 4px; color: #5a7a5e; font-size: 10px; font-weight: 800; cursor: pointer; }
-.nav-item.active { color: #8B0000; }
-.nav-item.active i { transform: translateY(-3px) scale(1.12); color: #8B0000; }
-.app-header {
-  display: flex; align-items: center; justify-content: space-between; background: #FFF8DC;
-  border: 3px solid #00008B; border-radius: 20px; padding: 12px 18px; margin-bottom: 16px;
-}
-.header-title { font-size: 15px; font-weight: 900; margin: 0; flex: 1; text-align: center; color: #006400; }
-.header-right-icon {
-  width: 38px; height: 38px; border-radius: 50%; background: #00008B; color: #fff;
-  display: flex; align-items: center; justify-content: center; border: 2px solid #006400; cursor: pointer;
-}
-.header-right-icon.admin-icon { background: #8B0000; }
-.page-view { display: none; }
-.page-view.active { display: block; }
-.card-clean { background: #FFFDF0; border: 3px solid #006400; border-radius: 20px; padding: 18px; margin-bottom: 14px; }
-.card-title { font-size: 14px; font-weight: 900; margin-bottom: 14px; color: #8B0000; }
-.banner-container { width: 100%; border-radius: 16px; overflow: hidden; border: 3px solid #00008B; margin-bottom: 16px; position: relative; max-height: 240px; }
-.banner-container img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.banner-text { position: absolute; bottom: 0; left: 0; right: 0; background: linear-gradient(to top, rgba(255,248,220,.95), transparent); padding: 18px 14px 10px; text-align: center; }
-.banner-title { font-size: 13px; font-weight: 900; color: #8B0000; }
-.banner-subtitle { font-size: 10px; font-weight: 800; color: #006400; }
-.stats-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.stat-card { background: #FFFDF0; border: 3px solid #00008B; border-radius: 16px; padding: 14px; display: flex; align-items: center; gap: 12px; }
-.stat-icon { width: 40px; height: 40px; border-radius: 12px; display: flex; align-items: center; justify-content: center; font-size: 16px; }
-.stat-icon.msg { background: rgba(0,100,.15); color: #006400; }
-.stat-icon.run { background: rgba(0,0,139,.15); color: #00008B; }
-.stat-icon.q { background: rgba(139,0,0,.15); color: #8B0000; }
-.stat-icon.up { background: rgba(139,0,139,.15); color: #8B008B; }
-.stat-label { font-size: 9px; font-weight: 800; color: #5a7a5e; }
-.stat-value { font-size: 15px; font-weight: 900; color: #0d2b14; }
-.high-perf-card { background: #FFFDF0; border: 4px solid #8B0000; border-radius: 20px; padding: 20px; margin-top: 14px; text-align: center; }
-.hp-stats-row { display: flex; justify-content: space-between; font-size: 10px; font-weight: 800; color: #5a7a5e; margin-bottom: 10px; flex-wrap: wrap; }
-.form-control, .form-select { background: #FFFDF0 !important; border: 3px solid #006400 !important; color: #0d2b14 !important; border-radius: 14px; padding: 11px 14px; font-size: 13px; }
-.btn-app { width: 100%; border: 3px solid #006400; border-radius: 12px; padding: 10px 16px; background: #006400; color: #fff; font-weight: 800; font-size: 13px; }
-.btn-secondary-app { width: 100%; border: 3px solid #00008B; border-radius: 12px; padding: 10px 16px; background: #FFFDF0; color: #00008B; font-weight: 800; font-size: 13px; }
-.task-card-new { background: #FFFDF0; border: 3px solid #00008B; border-radius: 18px; padding: 14px; margin-bottom: 12px; }
-.task-info-line { display: flex; justify-content: space-between; padding: 4px 0; font-size: 11px; font-weight: 800; border-bottom: 1px solid #c0b89a; }
-.task-btn-row-new { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
-.task-btn-new { padding: 7px; border-radius: 10px; border: 3px solid #00008B; font-weight: 800; font-size: 10px; cursor: pointer; background: transparent; color: #00008B; }
-.task-btn-new.green { border-color: #006400; color: #006400; }
-.task-btn-new.red { border-color: #8B0000; color: #8B0000; grid-column: span 2; }
-.toast-clean { position: fixed; top: 18px; right: 18px; z-index: 99999; background: #006400; color: #fff; padding: 12px 18px; border-radius: 14px; font-size: 12px; font-weight: 800; display: none; }
-.toast-clean.error { background: #8B0000; }
-</style>
-</head>
-<body>
-<div id="toastBox" class="toast-clean"></div>
-<div class="app-container">
-  <div class="app-header">
-    <i class="fas fa-door-open" style="color:#8B0000;cursor:pointer;" onclick="logoutUser()"></i>
-    <h1 class="header-title" id="headerUserName">FB SERVER PANEL</h1>
-    <div class="header-right-icon" id="headerRightIcon" onclick="openAdminModal()"><i class="fas fa-crown"></i></div>
-  </div>
-
-  <div class="page-view active" id="tab-dashboard">
-    <div class="banner-container">
-      <img src="/api/banner" alt="Banner">
-      <div class="banner-text">
-        <div class="banner-title">FB PERSISTENT SERVER</div>
-        <div class="banner-subtitle">AUTO-RESUME • ZERO DOWNTIME</div>
-      </div>
-    </div>
-    <div class="stats-grid">
-      <div class="stat-card"><div class="stat-icon msg"><i class="fas fa-envelope"></i></div><div><div class="stat-label">MSG SENT</div><div class="stat-value" id="stSent">0</div></div></div>
-      <div class="stat-card"><div class="stat-icon run"><i class="fas fa-play-circle"></i></div><div><div class="stat-label">RUNNING</div><div class="stat-value" id="stRun">0</div></div></div>
-      <div class="stat-card"><div class="stat-icon q"><i class="fas fa-clock"></i></div><div><div class="stat-label">QUEUED</div><div class="stat-value" id="stQ">0</div></div></div>
-      <div class="stat-card"><div class="stat-icon up"><i class="fas fa-heartbeat"></i></div><div><div class="stat-label">UPTIME</div><div class="stat-value" id="stUp">0S</div></div></div>
-    </div>
-    <div class="high-perf-card">
-      <div style="font-size:12px;font-weight:900;color:#00008B;">✦ HIGH-PERFORMANCE • AUTO-RESUME ✦</div>
-      <div style="font-size:18px;font-weight:900;color:#8B0000;margin:8px 0;">⚡ B9DN9M G9NG FB ENGINE ⚡</div>
-      <div class="hp-stats-row"><span>LIVE DATE:</span><span id="hpLiveDate" style="color:#8B0000;">—</span></div>
-    </div>
-  </div>
-
-  <div class="page-view" id="tab-broadcast">
-    <div class="card-clean">
-      <div class="card-title"><i class="fas fa-paper-plane"></i> CREATE & START FB TASK</div>
-      <form id="taskForm" enctype="multipart/form-data">
-        <label style="font-size:11px;font-weight:800;color:#00008B;">Token Option</label>
-        <select class="form-select mb-3" name="tokenOption" id="tokenOption" onchange="toggleTokenInput()">
-          <option value="single">Single Token</option>
-          <option value="multiple">Token File</option>
-        </select>
-        <div id="singleTokenBox" class="mb-3">
-          <input type="password" class="form-control" name="singleToken" placeholder="ENTER FB ACCESS TOKEN">
-        </div>
-        <div id="fileTokenBox" class="mb-3" style="display:none;">
-          <input type="file" class="form-control" name="tokenFile">
-        </div>
-        <div class="form-check mb-3">
-          <input class="form-check-input" type="checkbox" name="persistTokens" value="1" id="persistTokens">
-          <label class="form-check-label" for="persistTokens" style="font-size:11px;font-weight:800;color:#006400;">Save local token copy for auto-resume after restart</label>
-        </div>
-        <input type="text" class="form-control mb-3" name="threadId" placeholder="INBOX / CONVERSATION UID" required>
-        <input type="text" class="form-control mb-3" name="kidx" placeholder="TASK PREFIX / HATER NAME" required>
-        <input type="text" class="form-control mb-3" name="lastHater" placeholder="LAST HATER NAME (OPTIONAL)">
-        <input type="number" class="form-control mb-3" name="time" value="10" min="1" required>
-        <input type="file" class="form-control mb-3" name="txtFile" accept=".txt" required>
-        <button type="submit" class="btn-app"><i class="fas fa-play me-2"></i>SAVE & START TASK</button>
-      </form>
-    </div>
-  </div>
-
-  <div class="page-view" id="tab-manage">
-    <div class="card-clean">
-      <div class="card-title"><i class="fas fa-tasks"></i> TASK MANAGE</div>
-      <button class="btn-secondary-app mb-3" onclick="loadTasks()"><i class="fas fa-rotate me-2"></i>REFRESH</button>
-      <div id="tasksContainer"></div>
-    </div>
-  </div>
-</div>
-
-<div class="bottom-nav">
-  <div class="nav-item active" id="nav-dashboard" onclick="showPage('dashboard')"><i class="fas fa-home"></i><span>Home</span></div>
-  <div class="nav-item" id="nav-broadcast" onclick="showPage('broadcast')"><i class="fas fa-paper-plane"></i><span>Broadcast</span></div>
-  <div class="nav-item" id="nav-manage" onclick="showPage('manage')"><i class="fas fa-user-cog"></i><span>Manage</span></div>
-</div>
-
-<div class="modal fade" id="adminModal" tabindex="-1">
-  <div class="modal-dialog modal-lg">
-    <div class="modal-content" style="background:#FFF8DC;border:4px solid #8B0000;border-radius:20px;">
-      <div class="modal-header" style="background:#FFFDF0;">
-        <h5 class="modal-title" style="font-weight:900;color:#8B0000;">ADMIN PANEL</h5>
-        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
-      </div>
-      <div class="modal-body" id="adminModalBody">
-        <input type="password" class="form-control mb-2" id="panelPassInput" placeholder="ADMIN PANEL PASSWORD">
-        <button class="btn-app" onclick="unlockAdminPanel()">UNLOCK</button>
-      </div>
-    </div>
-  </div>
-</div>
-
-<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+:root{--bg:#070812;--panel:#111326;--panel2:#171a33;--purple:#a855f7;--blue:#4287ff;--pink:#ed4dff;--text:#f4f1ff;--muted:#a09bbd}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}html,body{margin:0;height:100%;font-family:Inter,sans-serif;background:var(--bg);color:var(--text);text-transform:uppercase}
+body:before{content:"";position:fixed;inset:0;pointer-events:none;background:radial-gradient(circle at 8% 8%,#7025b52a,transparent 32%),radial-gradient(circle at 90% 85%,#1266b52b,transparent 34%);z-index:0}
+.app{position:relative;z-index:1;height:100%;overflow:auto;padding:14px 13px 92px;max-width:850px;margin:auto}
+.header{display:flex;align-items:center;justify-content:space-between;padding:13px 15px;border:1px solid #7545b8;border-radius:17px;background:#111326eF;box-shadow:0 0 20px #8b35df26;margin-bottom:15px}
+.brand{font-size:14px;font-weight:900;letter-spacing:2px;text-align:center;flex:1;text-shadow:0 0 13px #b85cff}.iconbtn{width:37px;height:37px;border:1px solid #a855f7;border-radius:12px;background:#251443;color:#e9c9ff}
+.banner{height:190px;overflow:hidden;border-radius:18px;border:1px solid #9b55ef;box-shadow:0 0 24px #8b35df33;margin-bottom:15px;position:relative;background:#111}.banner img{width:100%;height:100%;object-fit:cover}.banner:after{content:"";position:absolute;inset:40% 0 0;background:linear-gradient(transparent,#080812eF)}.bannertext{position:absolute;z-index:1;bottom:13px;left:10px;right:10px;text-align:center}.bannertext b{font-size:17px;letter-spacing:2px;text-shadow:0 0 12px #b45aff}.bannertext small{display:block;color:#d1b7ff;font-size:9px;letter-spacing:2px;margin-top:5px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.stat,.panel,.task{background:linear-gradient(145deg,#171a33,#0e1021);border:1px solid #594080;border-radius:16px;box-shadow:inset 0 0 18px #8d45d20c,0 5px 18px #0005}
+.stat{padding:14px;display:flex;align-items:center;gap:11px}.stat i{font-size:19px;color:#c47aff}.label{font-size:9px;color:var(--muted);font-weight:800}.value{font-size:18px;font-weight:900;margin-top:4px}.panel{padding:16px;margin-top:13px}.title{font-size:12px;color:#d5a8ff;font-weight:900;letter-spacing:1px;margin-bottom:13px}
+input,select{width:100%;background:#090b19;color:#fff;border:1px solid #60438b;border-radius:10px;padding:12px;margin:5px 0 10px;outline:none}input:focus,select:focus{border-color:#bd75ff;box-shadow:0 0 12px #9b4dff44}
+.btn{border:1px solid #9c5ce4;background:linear-gradient(100deg,#7428c9,#205bbd);color:white;border-radius:10px;padding:11px 14px;font-size:11px;font-weight:900;width:100%;letter-spacing:1px}.btn.outline{background:transparent;color:#d8b7ff}.btn.danger{background:#381526;border-color:#d84a7b;color:#ffb5cc}
+.nav{position:fixed;z-index:5;bottom:0;left:0;right:0;height:68px;background:#0d0e20f5;border-top:1px solid #68429b;display:flex;justify-content:space-around;align-items:center;backdrop-filter:blur(14px)}
+.nav div{text-align:center;color:#8983a7;font-size:9px;font-weight:900;cursor:pointer}.nav i{display:block;font-size:17px;margin-bottom:4px}.nav .active{color:#d39aff;text-shadow:0 0 12px #a855f7}
+.page{display:none}.page.active{display:block}.task{padding:13px;margin:10px 0}.taskhead{font-weight:900;color:#d6a1ff;font-size:11px;margin-bottom:7px}.line{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid #ffffff12;font-size:10px}.line span:first-child{color:#9189ad}.badge{color:#ffd17b}.twobtn{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
+.modal{display:none;position:fixed;z-index:10;inset:0;background:#000b;padding:18px;overflow:auto}.modalbox{max-width:720px;margin:35px auto;background:#111326;border:1px solid #a855f7;border-radius:18px;padding:17px;box-shadow:0 0 35px #9b4dff44}.modalhead{display:flex;justify-content:space-between;align-items:center;color:#d9aaff;font-weight:900;margin-bottom:14px}.userbox{padding:11px;border:1px solid #493365;border-radius:12px;margin:8px 0;background:#0c0e1e;font-size:10px}.muted{color:#9991b3;font-size:10px}.notice{font-size:10px;color:#d6c6f4;line-height:1.6;border:1px solid #60438b;border-radius:12px;padding:11px;margin-bottom:12px}
+.toast{position:fixed;z-index:20;top:15px;left:50%;transform:translateX(-50%);background:#54208a;color:white;padding:11px 16px;border-radius:10px;display:none;font-size:11px;font-weight:800;max-width:90%}
+@media(min-width:600px){.grid{grid-template-columns:repeat(4,1fr)}.banner{height:235px}}
+</style></head><body>
+<div id="toast" class="toast"></div><main class="app">
+<header class="header"><button class="iconbtn" onclick="logout()"><i class="fa-solid fa-right-from-bracket"></i></button><div class="brand" id="brand">PRINCE AURA+ FB PANEL</div><button class="iconbtn" onclick="openAdmin()"><i class="fa-solid fa-crown"></i></button></header>
+<section class="page active" id="home">
+<div class="banner"><img src="/api/banner" alt="PRINCE"><div class="bannertext"><b>PRINCE AURA+ ENGINE</b><small>NEON CONTROL • PERSISTENT DASHBOARD</small></div></div>
+<div class="grid">
+<div class="stat"><i class="fa-solid fa-envelope"></i><div><div class="label">SAVED RECORDS</div><div class="value" id="sent">0</div></div></div>
+<div class="stat"><i class="fa-solid fa-play-circle"></i><div><div class="label">RUNNING</div><div class="value" id="running">0</div></div></div>
+<div class="stat"><i class="fa-solid fa-pause-circle"></i><div><div class="label">PAUSED / INCOMPLETE</div><div class="value" id="paused">0</div></div></div>
+<div class="stat"><i class="fa-solid fa-clock"></i><div><div class="label">UPTIME</div><div class="value" id="uptime">0S</div></div></div>
+</div><div class="panel" style="text-align:center"><div class="title">✦ SYSTEM STATUS ✦</div><div style="font-size:17px;font-weight:900;color:#d6a1ff">AURA+ ONLINE</div><div class="muted" style="margin-top:7px" id="sysSub">JSON + SQLITE AUTO-MIGRATED • LIVE RUNNING STATS • DRY-RUN & SENT SEPARATED</div></div>
+</section>
+<section class="page" id="broadcast"><div class="panel"><div class="title"><i class="fa-solid fa-folder-plus"></i> SAVE & SCHEDULE TASK</div>
+<div class="notice">Task settings and progress are persisted in JSON and SQLite with auto-migration. Thread ID is optional. Dry-run ticks increment DRY-RUN count without increasing SENT.</div>
+<form id="taskForm"><input name="threadId" placeholder="THREAD / CONVERSATION ID (OPTIONAL)">
+<input name="kidx" placeholder="TASK PREFIX / LABEL">
+<input name="lastHater" placeholder="SECOND LABEL (OPTIONAL)">
+<input name="time" type="number" min="1" max="86400" value="10" placeholder="INTERVAL (SECONDS)">
+<select name="initialStatus"><option value="paused">SAVE AS PAUSED</option><option value="scheduled">SAVE & SCHEDULE</option></select>
+<label class="muted">TEXT FILE FOR TASK</label><input name="txtFile" type="file" accept=".txt" required>
+<button class="btn">SAVE TASK RECORD</button></form></div></section>
+<section class="page" id="manage"><div class="panel"><div class="title">TASK HISTORY</div><button class="btn outline" onclick="loadTasks()">REFRESH RECORDS</button><div id="tasks"></div></div></section>
+</main>
+<nav class="nav"><div class="active" data-page="home" onclick="page('home',this)"><i class="fa-solid fa-house"></i>HOME</div><div data-page="broadcast" onclick="page('broadcast',this)"><i class="fa-solid fa-folder-plus"></i>SAVE</div><div data-page="manage" onclick="page('manage',this)"><i class="fa-solid fa-clock-rotate-left"></i>HISTORY</div></nav>
+<div class="modal" id="adminModal"><div class="modalbox"><div class="modalhead"><span><i class="fa-solid fa-crown"></i> CENTRAL ADMIN PANEL</span><button class="iconbtn" onclick="closeAdmin()">✕</button></div>
+<div id="adminBody"><input id="panelPass" type="password" placeholder="ADMIN PANEL PASSWORD"><button class="btn" onclick="unlockAdmin()">UNLOCK ADMIN PANEL</button></div></div></div>
 <script>
-function showToast(msg, err){
-  let b = $('#toastBox').text(msg).toggleClass('error', !!err).fadeIn(180);
-  setTimeout(function(){ b.fadeOut(250); }, 2800);
+const $=s=>document.querySelector(s);
+function toast(m){let t=$('#toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',2600)}
+function page(p,el){document.querySelectorAll('.page').forEach(x=>x.classList.remove('active'));$('#'+p).classList.add('active');document.querySelectorAll('.nav div').forEach(x=>x.classList.remove('active'));el.classList.add('active');if(p==='manage')loadTasks();if(p==='home')loadStats()}
+async function api(url,opts={}){let r=await fetch(url,opts);let j=await r.json();if(!r.ok)throw Error(j.error||'REQUEST FAILED');return j}
+function formBody(obj){return new URLSearchParams(obj)}
+async function loadStats(){try{let s=await api('/api/stats');$('#sent').textContent=s.task_count;$('#running').textContent=s.running;$('#paused').textContent=s.paused;$('#uptime').textContent=s.uptime_sec+'S';$('#brand').textContent=s.user_display;$('#sysSub').textContent=`USERS: ${s.user_count} · SENT: ${s.total_sent} · DRY-RUN: ${s.total_dry_run_count}`}catch(e){toast(e.message)}}
+function safe(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function taskCards(list){if(!list.length)return '<div class="muted" style="text-align:center;padding:20px">NO SAVED TASK RECORDS</div>';return list.map(t=>`<div class="task"><div class="taskhead">ID: ${safe(t.task_id)} · <span class="badge">${safe(t.status)}</span></div><div class="line"><span>OWNER</span><span>${safe(t.owner)}</span></div><div class="line"><span>THREAD REF</span><span>${safe(t.thread_id||'OPTIONAL (NONE)')}</span></div><div class="line"><span>SENT / LINES</span><span>${safe(t.sent)} / ${safe(t.message_count)}</span></div><div class="line"><span>DRY-RUNS</span><span>${safe(t.dry_run_count||0)}</span></div><div class="line"><span>RESUME IDX</span><span>${safe(t.resume_index)}</span></div><div class="line"><span>FILE</span><span>${safe(t.filename||'—')}</span></div><div class="line"><span>MISSING TXT</span><span>${t.missing_txt_file?'YES':'NO'}</span></div><div class="line"><span>CREATED</span><span>${safe(t.created||'—')}</span></div>${(t.incomplete_reasons&&t.incomplete_reasons.length)?`<div class="line"><span>INCOMPLETE</span><span>${safe(t.incomplete_reasons.join(', '))}</span></div>`:''}<div class="twobtn"><button class="btn outline" onclick="scheduleTask('${safe(t.task_id)}')">SCHEDULE</button><button class="btn outline" onclick="archiveTask('${safe(t.task_id)}')">ARCHIVE</button></div></div>`).join('')}
+async function loadTasks(){try{let r=await api('/api/tasks');$('#tasks').innerHTML=taskCards(r.tasks)}catch(e){toast(e.message)}}
+async function scheduleTask(id){try{let r=await api('/api/schedule_task',{method:'POST',body:formBody({task_id:id})});toast(r.message);loadTasks();loadStats()}catch(e){toast(e.message)}}
+async function archiveTask(id){try{let r=await api('/api/archive_task',{method:'POST',body:formBody({task_id:id})});toast(r.message);loadTasks();loadStats()}catch(e){toast(e.message)}}
+function openAdmin(){$('#adminModal').style.display='block';unlockAdmin()}function closeAdmin(){$('#adminModal').style.display='none'}
+function renderRecoveryReport(rep){
+  if(!rep)return '';
+  const fmt=arr=>!arr.length?'<div class="muted">NONE</div>':arr.map(x=>`<div class="userbox"><b>${safe(x.task_id)}</b> · ${safe(x.status)} · SENT: ${safe(x.sent||0)} · DRY: ${safe(x.dry_run_count||0)} · FILE: ${safe(x.filename||'—')}${(x.reasons&&x.reasons.length)?`<div class="muted">REASONS: ${safe(x.reasons.join(', '))}</div>`:''}</div>`).join('');
+  return `<div class="title" style="margin-top:18px">RECOVERY REPORT (${safe(rep.recovered_at||'—')})</div>` +
+    `<div class="userbox"><b>SAVED:</b> ${rep.saved_tasks.length} · <b>SCHEDULED:</b> ${(rep.scheduled_after_restart||[]).length} · <b>PAUSED AFTER RESTART:</b> ${rep.paused_after_restart.length} · <b>INCOMPLETE:</b> ${rep.incomplete_tasks.length} · <b>MISSING TXT:</b> ${rep.missing_txt_tasks.length}</div>` +
+    `<div class="title" style="margin-top:10px">MISSING TXT FILES (${rep.missing_txt_tasks.length})</div>${fmt(rep.missing_txt_tasks)}` +
+    `<div class="title" style="margin-top:10px">INCOMPLETE RECORDS (${rep.incomplete_tasks.length})</div>${fmt(rep.incomplete_tasks)}` +
+    `<div class="title" style="margin-top:10px">SAVED RECORDS (${rep.saved_tasks.length})</div>${fmt(rep.saved_tasks)}`;
 }
-function showPage(p){
-  $('.page-view,.nav-item').removeClass('active');
-  $('#tab-'+p+',#nav-'+p).addClass('active');
-  if (p === 'manage') loadTasks();
-  if (p === 'dashboard') loadStats();
-}
-function toggleTokenInput(){
-  let s = $('#tokenOption').val() === 'single';
-  $('#singleTokenBox').toggle(s); $('#fileTokenBox').toggle(!s);
-}
-function updateClock(){
-  let d = new Date();
-  $('#hpLiveDate').text(d.toLocaleString());
-}
-function loadStats(){
-  $.get('/api/stats', function(s){
-    $('#stSent').text(s.total_msg_sent || 0);
-    $('#stRun').text(s.running || 0);
-    $('#stQ').text(s.queued || 0);
-    $('#stUp').text((s.uptime_sec || 0) + 'S');
-    if (s.user_display) $('#headerUserName').text(s.user_display);
-    if (s.is_admin) $('#headerRightIcon').addClass('admin-icon');
-  });
-}
-function renderTaskCards(list, target){
-  if (!list || !list.length){ $(target).html('<div class="text-center fw-bold">NO TASKS</div>'); return; }
-  let html = '';
-  list.forEach(function(t){
-    html += '<div class="task-card-new">' +
-      '<div style="font-weight:900;color:#8B0000;">ID: ' + t.task_id + ' · ' + (t.status || '').toUpperCase() + '</div>' +
-      '<div class="task-info-line"><span>THREAD</span><span>' + (t.thread_id || '') + '</span></div>' +
-      '<div class="task-info-line"><span>SENT / INDEX</span><span>' + t.sent + ' / ' + t.resume_index + '</span></div>' +
-      '<div class="task-info-line"><span>UPTIME</span><span>' + t.uptime_str + '</span></div>' +
-      (t.last_error ? '<div style="color:#8B0000;font-size:10px;font-weight:800;margin-top:4px;">ERR: ' + t.last_error + '</div>' : '') +
-      '<div class="task-btn-row-new">' +
-      '<button class="task-btn-new green" onclick="taskAction(\'/api/resume_task\',\'' + t.task_id + '\')">RESUME</button>' +
-      '<button class="task-btn-new" onclick="taskAction(\'/api/stop_task\',\'' + t.task_id + '\')">ARCHIVE</button>' +
-      '</div></div>';
-  });
-  $(target).html(html);
-}
-function loadTasks(){
-  $.get('/api/tasks', function(r){ renderTaskCards(r.tasks || [], '#tasksContainer'); });
-}
-function taskAction(url, taskId){
-  $.post(url, { task_id: taskId }, function(r){
-    showToast(r.message || 'UPDATED', !!r.error);
-    loadTasks(); loadStats();
-  });
-}
-function logoutUser(){
-  $.post('/api/logout', function(){ location.reload(); });
-}
-function openAdminModal(){
-  bootstrap.Modal.getOrCreateInstance(document.getElementById('adminModal')).show();
-}
-function unlockAdminPanel(){
-  $.post('/api/admin_panel', { panel_password: $('#panelPassInput').val() }, function(r){
-    renderTaskCards(r.tasks || [], '#adminModalBody');
-  }).fail(function(x){ showToast((x.responseJSON && x.responseJSON.error) || 'WRONG PASSWORD', true); });
-}
-$('#taskForm').submit(function(e){
-  e.preventDefault();
-  let fd = new FormData(this);
-  $.ajax({ url: '/api/start_task', type: 'POST', data: fd, processData: false, contentType: false,
-    success: function(r){ showToast(r.message || 'STARTED'); showPage('manage'); },
-    error: function(x){ showToast((x.responseJSON && x.responseJSON.error) || 'FAILED', true); }
-  });
-});
-$(function(){ updateClock(); setInterval(updateClock, 1000); loadStats(); setInterval(loadStats, 10000); });
-</script>
-</body>
-</html>"""
+async function unlockAdmin(){try{let pass=$('#panelPass')?$('#panelPass').value:(sessionStorage.getItem('adminPanelPass')||'');sessionStorage.setItem('adminPanelPass',pass);let r=await api('/api/admin_panel',{method:'POST',body:formBody({panel_password:pass})});let u=r.users.map(x=>`<div class="userbox"><b>${safe(x.username)}</b> · ${safe(x.role)}<div class="muted">CREATED: ${safe(x.created)} · TASKS: ${x.task_count}</div></div>`).join('')||'<div class="muted">NO USERS</div>';$('#adminBody').innerHTML=`<div class="title">REGISTERED USERS (${r.users.length})</div>${u}<div class="title" style="margin-top:18px">CREATE USER ACCOUNT</div><input id="newUser" placeholder="USERNAME"><input id="newPass" type="password" placeholder="PASSWORD (MIN 8)"><button class="btn" onclick="createUser()">CREATE USER</button>${renderRecoveryReport(r.recovery)}<div class="title" style="margin-top:20px">ALL TASK HISTORY (${r.tasks.length})</div><div id="adminTasks">${taskCards(r.tasks)}</div>`}catch(e){toast(e.message)}}
+async function createUser(){try{let r=await api('/api/admin_create_user',{method:'POST',body:formBody({username:$('#newUser').value.trim(),password:$('#newPass').value})});toast(r.message);unlockAdmin()}catch(e){toast(e.message)}}
+async function logout(){try{await api('/api/logout',{method:'POST'})}finally{location.reload()}}
+$('#taskForm').onsubmit=async e=>{e.preventDefault();try{let r=await api('/api/save_task',{method:'POST',body:new FormData(e.target)});toast(r.message);e.target.reset();loadStats();page('manage',document.querySelector('[data-page="manage"]'))}catch(x){toast(x.message)}};
+loadStats();setInterval(loadStats,15000);
+</script></body></html>"""
 
 
 @app.route("/api/banner")
 def api_banner():
+    import urllib.request
     try:
         req = urllib.request.Request(BANNER_URL, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=8) as r:
-            return Response(r.read(), mimetype=r.headers.get("Content-Type", "image/jpeg"))
+        with urllib.request.urlopen(req, timeout=8) as response:
+            content_type = response.headers.get("Content-Type", "image/gif")
+            return Response(response.read(), mimetype=content_type)
     except Exception:
         return Response(b"", mimetype="image/gif")
 
 
+@app.route("/")
+def index():
+    if not session.get("user") or session["user"] not in USERS:
+        return render_template_string(LOGIN_TEMPLATE)
+    return render_template_string(DASHBOARD_TEMPLATE)
+
+
 @app.route("/api/login", methods=["POST"])
 def api_login():
-    u = request.form.get("username", "").strip()
-    pw = request.form.get("password", "")
-    rec = USERS.get(u)
-    if not rec or hash_pass(rec["salt"], pw) != rec["pass"]:
+    username = request.form.get("username", "").strip()
+    password = request.form.get("password", "")
+    record = USERS.get(username)
+    if not record:
         return jsonify({"error": "Invalid username or password"}), 401
-    session["user"] = u
-    session["is_admin"] = (u == ADMIN_USERNAME)
-    return jsonify({"status": "ok", "user": u})
+
+    stored = record.get("password_hash")
+    valid = bool(stored and check_password_hash(stored, password))
+    if not valid and record.get("salt") and record.get("pass"):
+        import hashlib
+        old_hash = hashlib.sha256((record["salt"] + password).encode()).hexdigest()
+        if secrets.compare_digest(old_hash, record["pass"]):
+            record["password_hash"] = generate_password_hash(password)
+            record.pop("salt", None)
+            record.pop("pass", None)
+            save_users()
+            valid = True
+    if not valid:
+        return jsonify({"error": "Invalid username or password"}), 401
+
+    session.clear()
+    session["user"] = username
+    return jsonify({"status": "ok"})
 
 
 @app.route("/api/admin_login", methods=["POST"])
 def api_admin_login():
-    if request.form.get("admin_key", "") != ADMIN_KEY:
-        return jsonify({"error": "Invalid admin key"}), 401
+    if not secrets.compare_digest(request.form.get("admin_password", ""), ADMIN_PANEL_PASS):
+        return jsonify({"error": "Invalid admin password"}), 401
+    session.clear()
     session["user"] = ADMIN_USERNAME
-    session["is_admin"] = True
-    return jsonify({"status": "ok", "user": ADMIN_USERNAME})
+    session["admin_panel_unlocked"] = True
+    return jsonify({"status": "ok"})
 
 
 @app.route("/api/register", methods=["POST"])
 def api_register():
-    u = request.form.get("username", "").strip()
-    pw = request.form.get("password", "")
-    key = request.form.get("access_key", "").strip()
-    valid_keys = set(filter(None, os.getenv("REGISTER_KEYS", "72918,68271").split(",")))
-    if not u or len(pw) < 8:
-        return jsonify({"error": "Username required & password min 8 chars"}), 400
-    if u.lower() == "admin" or u in USERS:
+    username = request.form.get("username", "").strip()
+    password = request.form.get("password", "")
+    if not username or len(username) < 3 or len(username) > 32:
+        return jsonify({"error": "Username must be 3-32 characters"}), 400
+    if len(password) < 8:
+        return jsonify({"error": "Password must be at least 8 characters"}), 400
+    if username.lower() in ("admin", "administrator") or username in USERS:
         return jsonify({"error": "Username already taken"}), 400
-    if key not in valid_keys:
-        return jsonify({"error": "Invalid access key"}), 403
-    salt = secrets.token_hex(8)
-    USERS[u] = {"salt": salt, "pass": hash_pass(salt, pw), "created": time.time()}
-    save_users()
-    session["user"] = u
-    session["is_admin"] = False
-    return jsonify({"status": "ok", "message": "Account created!"})
+    with lock:
+        if username in USERS:
+            return jsonify({"error": "Username already taken"}), 400
+        USERS[username] = {
+            "password_hash": generate_password_hash(password),
+            "created": time.time(),
+            "role": "user",
+        }
+        save_users()
+    session.clear()
+    session["user"] = username
+    return jsonify({"status": "ok", "message": "Account created"})
 
 
 @app.route("/api/logout", methods=["POST"])
@@ -772,188 +898,225 @@ def api_logout():
     return jsonify({"status": "ok"})
 
 
-@app.route("/")
-def index():
-    if not session.get("user"):
-        return render_template_string(LOGIN_TEMPLATE)
-    return render_template_string(HTML_TEMPLATE)
-
-
 @app.route("/api/stats")
-@login_required_api
+@login_required
 def api_stats():
-    user = session["user"]
-    is_admin = _is_admin()
+    username = session["user"]
+    admin = is_admin()
     with lock:
-        tasks = list(tasks_state.get("tasks", {}).values())
-        if not is_admin:
-            tasks = [t for t in tasks if t.get("owner") == user]
-        running = sum(1 for t in tasks if t.get("status") == "running")
-        queued = sum(1 for t in tasks if t.get("status") == "queued")
-        sent = sum(int(t.get("sent", 0) or 0) for t in tasks)
-    return jsonify({
-        "user": user,
-        "user_display": ADMIN_DISPLAY_NAME if is_admin else user,
-        "is_admin": is_admin,
-        "running": running,
-        "queued": queued,
-        "total_msg_sent": max(sent, GLOBAL_STATS["total_msg_sent"] if is_admin else sent),
-        "uptime_sec": int(time.time() - PROCESS_START_TIME),
-    })
+        tasks = list(tasks_state["tasks"].items())
+        if not admin:
+            tasks = [(tid, t) for tid, t in tasks if t.get("owner") == username]
+        running = sum(
+            1 for tid, t in tasks
+            if tid in ACTIVE_WORKERS or t.get("status") == "running"
+        )
+        scheduled = sum(
+            1 for tid, t in tasks
+            if tid not in ACTIVE_WORKERS and t.get("status") == "scheduled"
+        )
+        paused = sum(
+            1 for tid, t in tasks
+            if tid not in ACTIVE_WORKERS and t.get("status") not in ("archived", "completed", "scheduled", "running")
+        )
+        incomplete = sum(1 for _, t in tasks if t.get("status") == "incomplete_record")
+        total_sent = sum(int(t.get("sent", 0) or 0) for _, t in tasks)
+        total_dry = sum(int(t.get("dry_run_count", 0) or 0) for _, t in tasks)
+        return jsonify({
+            "user_display": ADMIN_DISPLAY_NAME if admin else username,
+            "task_count": len(tasks),
+            "paused": paused,
+            "scheduled": scheduled,
+            "running": running,
+            "incomplete": incomplete,
+            "total_sent": total_sent,
+            "total_dry_run_count": total_dry,
+            "user_count": len(USERS) if admin else 1,
+            "uptime_sec": int(time.time() - PROCESS_START_TIME),
+        })
 
 
 @app.route("/api/tasks")
-@login_required_api
+@login_required
 def api_tasks():
-    user = session["user"]
-    is_admin = _is_admin()
-    out = []
+    username = session["user"]
     with lock:
-        for tid, t in tasks_state.get("tasks", {}).items():
-            if not is_admin and t.get("owner") != user:
-                continue
-            out.append({
-                "task_id": tid,
-                "thread_id": t.get("thread_id", ""),
-                "sent": int(t.get("sent", 0) or 0),
-                "resume_index": int(t.get("resume_index", 0) or 0),
-                "status": t.get("status", "queued"),
-                "uptime_str": format_uptime_long(_task_uptime(t)),
-                "last_error": t.get("last_error", ""),
-            })
-    out.reverse()
-    return jsonify({"tasks": out})
+        items = [
+            task_view(tid, task)
+            for tid, task in tasks_state["tasks"].items()
+            if is_admin() or task.get("owner") == username
+        ]
+    items.reverse()
+    return jsonify({"tasks": items})
 
 
-@app.route("/api/start_task", methods=["POST"])
-@login_required_api
-def api_start_task():
-    opt = request.form.get("tokenOption", "single")
-    tokens = []
-    if opt == "multiple":
-        tf = request.files.get("tokenFile")
-        if not tf or not tf.filename:
-            return jsonify({"error": "Token file required"}), 400
-        tokens = [x.strip() for x in tf.read().decode("utf-8", errors="ignore").splitlines() if x.strip()]
-    else:
-        tok = request.form.get("singleToken", "").strip()
-        if not tok:
-            return jsonify({"error": "Single token required"}), 400
-        tokens = [tok]
-
+@app.route("/api/save_task", methods=["POST"])
+@login_required
+def api_save_task():
     txt = request.files.get("txtFile")
     if not txt or not txt.filename:
-        return jsonify({"error": "Text file required"}), 400
-
-    thread_id = request.form.get("threadId", "").strip()
-    prefix = request.form.get("kidx", "").strip()
-    last_prefix = request.form.get("lastHater", "").strip()
-    persist_tokens = request.form.get("persistTokens") == "1"
+        return jsonify({"error": "Please select a TXT file"}), 400
+    raw = txt.read()
+    if len(raw) > 2 * 1024 * 1024:
+        return jsonify({"error": "TXT file must be 2 MB or smaller"}), 400
+    safe_name = secure_filename(txt.filename) or "record.txt"
+    task_id = secrets.token_urlsafe(6).replace("-", "").replace("_", "")[:10]
+    stored_name = f"{task_id}_{safe_name}"
+    (UPLOAD_DIR / stored_name).write_bytes(raw)
+    lines = [line for line in raw.decode("utf-8", errors="ignore").splitlines() if line.strip()]
     try:
         interval = max(1, min(int(request.form.get("time", "10")), 86400))
     except ValueError:
         interval = 10
-
-    task_id = "".join(random.choices(string.ascii_letters + string.digits, k=8))
-    safe_name = secure_filename(txt.filename) or "messages.txt"
-    stored_name = f"{task_id}_{safe_name}"
-    raw_txt = txt.read()
-    (UPLOAD_DIR / stored_name).write_bytes(raw_txt)
-    line_count = len([ln for ln in raw_txt.decode("utf-8", errors="ignore").splitlines() if ln.strip()])
-
-    _save_task_tokens(task_id, tokens, persist=persist_tokens)
-
+    requested_status = str(request.form.get("initialStatus", "paused") or "paused").lower()
+    initial_status = "scheduled" if requested_status == "scheduled" else "paused"
+    now = time.time()
+    task = {
+        "owner": session["user"],
+        "thread_id": request.form.get("threadId", "").strip()[:200],
+        "name_prefix": request.form.get("kidx", "").strip()[:100],
+        "last_hater_name": request.form.get("lastHater", "").strip()[:100],
+        "time_interval": interval,
+        "filename": stored_name,
+        "message_count": len(lines),
+        "sent": 0,
+        "dry_run_count": 0,
+        "resume_index": 0,
+        "status": initial_status,
+        "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "run_since": 0,
+        "next_run_at": now if initial_status == "scheduled" else 0,
+        "updated_at": now,
+        "incomplete_reasons": [],
+        "warnings": [],
+        "missing_txt_file": False,
+        "last_error": "",
+    }
+    reasons = validate_task_record(task_id, task)
+    task["incomplete_reasons"] = reasons
+    task["warnings"] = compute_task_warnings(task)
+    task["missing_txt_file"] = ("missing_upload_file" in reasons or "missing_filename" in reasons)
+    if reasons:
+        task["status"] = "incomplete_record"
+        task["last_error"] = "Incomplete record: " + ", ".join(reasons)
     with lock:
-        tasks_state["tasks"][task_id] = {
-            "thread_id": thread_id,
-            "name_prefix": prefix,
-            "last_hater_name": last_prefix,
-            "time_interval": interval,
-            "filename": stored_name,
-            "message_count": line_count,
-            "token_count": len(tokens),
-            "sent": 0,
-            "resume_index": 0,
-            "uptime_acc": 0.0,
-            "run_since": 0.0,
-            "last_error": "",
-            "status": "queued",
-            "owner": session["user"],
-        }
-        save_tasks_state(force=True)
-    start_task_thread(task_id)
-    return jsonify({"status": "ok", "task_id": task_id, "message": f"Task {task_id} started"})
+        tasks_state["tasks"][task_id] = task
+        save_state()
+    return jsonify({"status": "ok", "task_id": task_id, "message": f"Task {task_id} saved as {task['status'].upper()}"})
 
 
-@app.route("/api/resume_task", methods=["POST"])
-@login_required_api
-def api_resume_task():
-    tid = request.form.get("task_id", "").strip()
+@app.route("/api/schedule_task", methods=["POST"])
+@login_required
+def api_schedule_task():
+    task_id = request.form.get("task_id", "").strip()
     with lock:
-        t = tasks_state["tasks"].get(tid)
-        if not t:
+        task = tasks_state["tasks"].get(task_id)
+        if not task:
             return jsonify({"error": "Task not found"}), 404
-        if not _is_admin() and t.get("owner") != session["user"]:
+        if not is_admin() and task.get("owner") != session["user"]:
             return jsonify({"error": "Access denied"}), 403
-        t["status"] = "queued"
-        save_tasks_state(force=True)
-    start_task_thread(tid)
-    return jsonify({"status": "ok", "message": f"Task {tid} resumed"})
+        reasons = validate_task_record(task_id, task)
+        if reasons:
+            task["status"] = "incomplete_record"
+            task["incomplete_reasons"] = reasons
+            task["last_error"] = "Incomplete record: " + ", ".join(reasons)
+            save_state()
+            return jsonify({"error": "Task is incomplete; fix file/lines first"}), 400
+        if int(task.get("resume_index", 0) or 0) >= int(task.get("message_count", 0) or 0):
+            task["resume_index"] = 0
+        task["status"] = "scheduled"
+        task["next_run_at"] = time.time()
+        task["last_error"] = ""
+        save_state()
+    return jsonify({"status": "ok", "message": f"Task {task_id} scheduled"})
 
 
-@app.route("/api/stop_task", methods=["POST"])
-@login_required_api
-def api_stop_task():
-    tid = request.form.get("task_id", "").strip()
+@app.route("/api/archive_task", methods=["POST"])
+@login_required
+def api_archive_task():
+    task_id = request.form.get("task_id", "").strip()
     with lock:
-        t = tasks_state["tasks"].get(tid)
-        if not t:
+        task = tasks_state["tasks"].get(task_id)
+        if not task:
             return jsonify({"error": "Task not found"}), 404
-        if not _is_admin() and t.get("owner") != session["user"]:
+        if not is_admin() and task.get("owner") != session["user"]:
             return jsonify({"error": "Access denied"}), 403
-        t["status"] = "archived"
-        _active_runners.pop(tid, None)
-        if t.get("run_since"):
-            t["uptime_acc"] = float(_task_uptime(t))
-            t["run_since"] = 0
-        save_tasks_state(force=True)
-    return jsonify({"status": "ok", "message": f"Task {tid} archived"})
+        task["status"] = "archived"
+        task["run_since"] = 0
+        task["next_run_at"] = 0
+        save_state()
+    return jsonify({"status": "ok", "message": "Task record archived"})
 
 
 @app.route("/api/admin_panel", methods=["POST"])
-@login_required_api
+@login_required
 def api_admin_panel():
-    if not _is_admin():
+    if not is_admin():
         return jsonify({"error": "Access denied"}), 403
-    if request.form.get("panel_password", "") != ADMIN_PANEL_PASS:
+    supplied = request.form.get("panel_password", "")
+    if not session.get("admin_panel_unlocked") and not secrets.compare_digest(supplied, ADMIN_PANEL_PASS):
         return jsonify({"error": "Wrong admin panel password"}), 403
+    session["admin_panel_unlocked"] = True
     with lock:
-        tasks = [
-            {
-                "task_id": tid,
-                "thread_id": t.get("thread_id", ""),
-                "sent": int(t.get("sent", 0) or 0),
-                "resume_index": int(t.get("resume_index", 0) or 0),
-                "status": t.get("status", "queued"),
-                "uptime_str": format_uptime_long(_task_uptime(t)),
-                "last_error": t.get("last_error", ""),
-            }
-            for tid, t in tasks_state.get("tasks", {}).items()
-        ]
+        users = []
+        for username, record in USERS.items():
+            count = sum(1 for t in tasks_state["tasks"].values() if t.get("owner") == username)
+            users.append({
+                "username": username,
+                "role": record.get("role", "user"),
+                "created": time.strftime("%Y-%m-%d %H:%M", time.localtime(record.get("created", time.time()))),
+                "task_count": count,
+            })
+        users.sort(key=lambda x: (x["role"] != "admin", x["username"].lower()))
+        tasks = [task_view(tid, task) for tid, task in tasks_state["tasks"].items()]
+        report = dict(RECOVERY_REPORT)
     tasks.reverse()
-    return jsonify({"tasks": tasks})
+    return jsonify({"users": users, "tasks": tasks, "recovery": report})
+
+
+@app.route("/api/admin_create_user", methods=["POST"])
+@login_required
+def api_admin_create_user():
+    if not is_admin():
+        return jsonify({"error": "Access denied"}), 403
+    username = request.form.get("username", "").strip()
+    password = request.form.get("password", "")
+    if len(username) < 3 or len(username) > 32 or len(password) < 8:
+        return jsonify({"error": "Username 3-32 chars; password minimum 8 chars"}), 400
+    with lock:
+        if username in USERS or username.lower() in ("admin", "administrator"):
+            return jsonify({"error": "Username already exists"}), 400
+        USERS[username] = {
+            "password_hash": generate_password_hash(password),
+            "created": time.time(),
+            "role": "user",
+        }
+        save_users()
+    return jsonify({"status": "ok", "message": f"User {username} created"})
 
 
 @app.route("/health")
 def health():
     with lock:
-        running = sum(1 for t in tasks_state["tasks"].values() if t.get("status") == "running")
-        queued = sum(1 for t in tasks_state["tasks"].values() if t.get("status") == "queued")
-    return {"ok": True, "ui": "wp_parity", "storage": "persistent", "running": running, "queued": queued}
+        count = len(tasks_state.get("tasks", {}))
+        report = dict(RECOVERY_REPORT)
+        active_count = len(ACTIVE_WORKERS)
+    return jsonify({
+        "ok": True,
+        "app": "PRINCE AURA+",
+        "saved_task_records": count,
+        "active_workers": active_count,
+        "storage": {"json": str(STATE_FILE.name), "sqlite": str(SQLITE_FILE.name)},
+        "recovery": report,
+        "dry_run": FB_DRY_RUN,
+        "auto_resume_on_startup": AUTO_RESUME_ON_STARTUP,
+        "webhook_configured": bool(MESSAGING_WEBHOOK_URL),
+    })
 
 
 if __name__ == "__main__":
-    threading.Thread(target=heartbeat_worker, daemon=True).start()
-    threading.Thread(target=resume_tasks_on_startup, daemon=True).start()
-    port = int(os.getenv("PORT", "5000"))
+    scheduler_thread = threading.Thread(target=task_scheduler_worker, daemon=True, name="task_scheduler")
+    scheduler_thread.start()
+    port = int(os.environ.get("PORT", "5000"))
+    logger.info("Starting PRINCE AURA+ dashboard on port %s", port)
     app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
