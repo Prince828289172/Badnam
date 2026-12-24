@@ -1,1122 +1,1417 @@
-import os
-import json
-import time
-import sqlite3
-import secrets
-import logging
-import threading
-from pathlib import Path
+import base64
+from datetime import datetime
 from functools import wraps
-from urllib import request as urlrequest, error as urlerror
+import hashlib
+import hmac
+import json
+import os
+import random
+import sqlite3
+import threading
+import time
+import uuid
 
-from flask import Flask, request, render_template_string, jsonify, session, Response
-from werkzeug.security import generate_password_hash, check_password_hash
-from werkzeug.utils import secure_filename
+from flask import Flask, flash, jsonify, redirect, render_template_string, request, session
+import requests
+from werkzeug.security import check_password_hash, generate_password_hash
 
-# ==========================================================
-# PRINCE AURA+ FB DASHBOARD
-# Persistent accounts + task history + central admin panel.
-# Consistent JSON + SQLite storage, SQLite auto-migration,
-# optional thread_id, task scheduler, sending worker,
-# live /api/stats running count, and separate sent vs dry_run_count.
-# ==========================================================
+try:
+    from cryptography.fernet import Fernet
+    _HAS_FERNET = True
+except Exception:
+    Fernet = None
+    _HAS_FERNET = False
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
-logger = logging.getLogger("prince_aura_fb")
+# Env-free fixed config
+FIXED_SECRET_KEY = "prince-aura-vip-secret-2026-fixed"
+FIXED_TOKEN_KEY = "prince-aura-vip-token-key-2026-fixed"
+AUTO_RESUME_ON_STARTUP = True
+FB_DRY_RUN = False
 
-BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
-UPLOAD_DIR = DATA_DIR / "uploads"
-STATE_FILE = DATA_DIR / "state.json"
-USERS_FILE = DATA_DIR / "users.json"
-SQLITE_FILE = DATA_DIR / "tasks_recovery.sqlite3"
-for folder in (DATA_DIR, UPLOAD_DIR):
-    folder.mkdir(parents=True, exist_ok=True)
+ADMIN_USERNAME = "PRINCE_X_AFFAN"
+ADMIN_PASSWORD = "Prince143"
+DEFAULT_ADMIN_USERNAME = "PRINCE_X_AFFAN"
+DEFAULT_ADMIN_PASSWORD = "Prince143"
 
 app = Flask(__name__)
-app.debug = False
-app.config["MAX_CONTENT_LENGTH"] = 3 * 1024 * 1024
+app.secret_key = FIXED_SECRET_KEY
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-if os.environ.get("SESSION_COOKIE_SECURE", "0") == "1":
-    app.config["SESSION_COOKIE_SECURE"] = True
 
-secret_file = DATA_DIR / "flask_secret.key"
-if os.environ.get("FLASK_SECRET_KEY"):
-    app.secret_key = os.environ["FLASK_SECRET_KEY"]
-elif secret_file.exists():
-    app.secret_key = secret_file.read_text(encoding="utf-8").strip()
-else:
-    secret = secrets.token_hex(32)
-    secret_file.write_text(secret, encoding="utf-8")
-    app.secret_key = secret
-
-ADMIN_USERNAME = os.environ.get("ADMIN_USER", "ARJUNTHAKUR")
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASS", "ARJUNTHAKUR")
-ADMIN_PANEL_PASS = os.environ.get("ADMIN_PANEL_PASS", "PRINCE_X_AFFAN")
-ADMIN_DISPLAY_NAME = "PRINCE • SERVER OWNER"
-BANNER_URL = os.environ.get(
-    "BANNER_URL",
-    "https://i.ibb.co/m5mKsjG2/zk-NBtlym-M6z-X4-Dndr-U.gif"
-)
-
-# Authorized messaging gateway settings (optional thread_id)
-MESSAGING_WEBHOOK_URL = os.environ.get("MESSAGING_WEBHOOK_URL", "").strip()
-MESSAGING_AUTH_TOKEN = os.environ.get("MESSAGING_AUTH_TOKEN", "").strip()
-FB_DRY_RUN = os.environ.get("FB_DRY_RUN", "1") == "1"
-AUTO_RESUME_ON_STARTUP = os.environ.get("AUTO_RESUME_ON_STARTUP", "1") == "1"
-
-lock = threading.RLock()
+VALID_STATES = ("RUNNING", "STOPPED", "INTERRUPTED", "COMPLETED", "ERROR")
+NON_RESTARTABLE_STATES = ("STOPPED", "COMPLETED")
+DB_LOCK = threading.RLock()
+SPAWN_LOCK = threading.RLock()
+active_threads = {}
+stop_events = {}
+task_restarting = set()
 PROCESS_START_TIME = time.time()
-ACTIVE_WORKERS = set()
-WORKER_SEMAPHORE = threading.Semaphore(max(1, int(os.environ.get("MAX_CONCURRENT_WORKERS", "4"))))
-RECOVERY_REPORT = {
-    "saved_tasks": [],
-    "incomplete_tasks": [],
-    "missing_txt_tasks": [],
-    "paused_after_restart": [],
-    "scheduled_after_restart": [],
-    "skipped_terminal": [],
-    "recovered_at": "",
-}
 
-SQLITE_EXPECTED_COLUMNS = {
-    "task_id": "TEXT PRIMARY KEY",
-    "owner": "TEXT NOT NULL DEFAULT ''",
-    "thread_id": "TEXT NOT NULL DEFAULT ''",
-    "name_prefix": "TEXT NOT NULL DEFAULT ''",
-    "last_hater_name": "TEXT NOT NULL DEFAULT ''",
-    "time_interval": "INTEGER NOT NULL DEFAULT 10",
-    "filename": "TEXT NOT NULL DEFAULT ''",
-    "message_count": "INTEGER NOT NULL DEFAULT 0",
-    "sent": "INTEGER NOT NULL DEFAULT 0",
-    "dry_run_count": "INTEGER NOT NULL DEFAULT 0",
-    "resume_index": "INTEGER NOT NULL DEFAULT 0",
-    "status": "TEXT NOT NULL DEFAULT 'paused'",
-    "created": "TEXT NOT NULL DEFAULT ''",
-    "run_since": "REAL NOT NULL DEFAULT 0",
-    "next_run_at": "REAL NOT NULL DEFAULT 0",
-    "last_error": "TEXT NOT NULL DEFAULT ''",
-    "incomplete_reasons_json": "TEXT NOT NULL DEFAULT '[]'",
-    "warnings_json": "TEXT NOT NULL DEFAULT '[]'",
-    "missing_txt_file": "INTEGER NOT NULL DEFAULT 0",
-    "updated_at": "REAL NOT NULL DEFAULT 0",
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "prince_aura_data")
+os.makedirs(DATA_DIR, exist_ok=True)
+DB_PATH = os.path.join(DATA_DIR, "bot_manager.db")
+MESSAGES_DIR = os.path.join(DATA_DIR, "task_messages")
+os.makedirs(MESSAGES_DIR, exist_ok=True)
+
+HEADERS = {
+    "Connection": "keep-alive",
+    "Cache-Control": "max-age=0",
+    "Upgrade-Insecure-Requests": "1",
+    "User-Agent": "Mozilla/5.0 (Linux; Android 11; TECNO CE7j) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/101.0.4951.40 Mobile Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8",
+    "Accept-Encoding": "gzip, deflate",
+    "Accept-Language": "en-US,en;q=0.9,fr;q=0.8",
+    "referer": "https://www.facebook.com/",
+    "Origin": "https://www.facebook.com",
 }
 
 
-def atomic_json(path, data):
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+def save_messages_file(thread_key: str, messages: list):
+    safe_name = os.path.basename(thread_key)
+    path = os.path.join(MESSAGES_DIR, f"{safe_name}.json")
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(messages, f, ensure_ascii=False)
+    os.replace(tmp_path, path)
 
 
-def init_sqlite():
-    conn = sqlite3.connect(SQLITE_FILE, timeout=30)
+def load_saved_messages(thread_key: str) -> list:
+    safe_name = os.path.basename(thread_key)
+    path = os.path.join(MESSAGES_DIR, f"{safe_name}.json")
+    if not os.path.exists(path):
+        return []
     try:
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS tasks (
-                task_id TEXT PRIMARY KEY,
-                owner TEXT NOT NULL DEFAULT '',
-                thread_id TEXT NOT NULL DEFAULT '',
-                name_prefix TEXT NOT NULL DEFAULT '',
-                last_hater_name TEXT NOT NULL DEFAULT '',
-                time_interval INTEGER NOT NULL DEFAULT 10,
-                filename TEXT NOT NULL DEFAULT '',
-                message_count INTEGER NOT NULL DEFAULT 0,
-                sent INTEGER NOT NULL DEFAULT 0,
-                dry_run_count INTEGER NOT NULL DEFAULT 0,
-                resume_index INTEGER NOT NULL DEFAULT 0,
-                status TEXT NOT NULL DEFAULT 'paused',
-                created TEXT NOT NULL DEFAULT '',
-                run_since REAL NOT NULL DEFAULT 0,
-                next_run_at REAL NOT NULL DEFAULT 0,
-                last_error TEXT NOT NULL DEFAULT '',
-                incomplete_reasons_json TEXT NOT NULL DEFAULT '[]',
-                warnings_json TEXT NOT NULL DEFAULT '[]',
-                missing_txt_file INTEGER NOT NULL DEFAULT 0,
-                updated_at REAL NOT NULL DEFAULT 0
-            )
-        """)
-        existing_cols = {
-            row[1] for row in conn.execute("PRAGMA table_info(tasks);").fetchall()
-        }
-        for col, col_def in SQLITE_EXPECTED_COLUMNS.items():
-            if col == "task_id" or col in existing_cols:
-                continue
-            alter_def = col_def.replace("PRIMARY KEY", "").strip()
-            conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} {alter_def};")
-            logger.info("SQLite auto-migration: added column '%s' to tasks", col)
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def write_sqlite_tasks_tx(tasks_dict, now):
-    init_sqlite()
-    conn = sqlite3.connect(SQLITE_FILE, timeout=30)
-    try:
-        conn.execute("BEGIN IMMEDIATE;")
-        existing_ids = {row[0] for row in conn.execute("SELECT task_id FROM tasks").fetchall()}
-        current_ids = set(tasks_dict.keys())
-        for removed_id in existing_ids - current_ids:
-            conn.execute("DELETE FROM tasks WHERE task_id = ?", (removed_id,))
-
-        for tid, t in tasks_dict.items():
-            reasons = list(t.get("incomplete_reasons", []) or [])
-            warnings = list(t.get("warnings", []) or [])
-            missing_txt = 1 if ("missing_upload_file" in reasons or "missing_filename" in reasons) else 0
-            conn.execute("""
-                INSERT INTO tasks (
-                    task_id, owner, thread_id, name_prefix, last_hater_name,
-                    time_interval, filename, message_count, sent, dry_run_count,
-                    resume_index, status, created, run_since, next_run_at,
-                    last_error, incomplete_reasons_json, warnings_json,
-                    missing_txt_file, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(task_id) DO UPDATE SET
-                    owner=excluded.owner,
-                    thread_id=excluded.thread_id,
-                    name_prefix=excluded.name_prefix,
-                    last_hater_name=excluded.last_hater_name,
-                    time_interval=excluded.time_interval,
-                    filename=excluded.filename,
-                    message_count=excluded.message_count,
-                    sent=excluded.sent,
-                    dry_run_count=excluded.dry_run_count,
-                    resume_index=excluded.resume_index,
-                    status=excluded.status,
-                    created=excluded.created,
-                    run_since=excluded.run_since,
-                    next_run_at=excluded.next_run_at,
-                    last_error=excluded.last_error,
-                    incomplete_reasons_json=excluded.incomplete_reasons_json,
-                    warnings_json=excluded.warnings_json,
-                    missing_txt_file=excluded.missing_txt_file,
-                    updated_at=excluded.updated_at
-            """, (
-                tid,
-                str(t.get("owner", "")),
-                str(t.get("thread_id", "")),
-                str(t.get("name_prefix", "")),
-                str(t.get("last_hater_name", "")),
-                int(t.get("time_interval", 10) or 10),
-                str(t.get("filename", "")),
-                int(t.get("message_count", 0) or 0),
-                int(t.get("sent", 0) or 0),
-                int(t.get("dry_run_count", 0) or 0),
-                int(t.get("resume_index", 0) or 0),
-                str(t.get("status", "paused")),
-                str(t.get("created", "")),
-                float(t.get("run_since", 0) or 0),
-                float(t.get("next_run_at", 0) or 0),
-                str(t.get("last_error", "")),
-                json.dumps(reasons, ensure_ascii=False),
-                json.dumps(warnings, ensure_ascii=False),
-                missing_txt,
-                float(t.get("updated_at", now) or now),
-            ))
-        conn.execute("COMMIT;")
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return [str(m).strip() for m in data if str(m).strip()]
     except Exception:
-        conn.execute("ROLLBACK;")
-        raise
-    finally:
-        conn.close()
+        pass
+    return []
 
 
-def load_tasks_from_sqlite():
-    if not SQLITE_FILE.exists():
-        return {}
-    init_sqlite()
-    conn = sqlite3.connect(SQLITE_FILE, timeout=30)
-    conn.row_factory = sqlite3.Row
-    try:
-        rows = conn.execute("SELECT * FROM tasks").fetchall()
-        out = {}
-        for r in rows:
-            keys = set(r.keys())
-            try:
-                reasons = json.loads(r["incomplete_reasons_json"] or "[]") if "incomplete_reasons_json" in keys else []
-                if not isinstance(reasons, list):
-                    reasons = []
-            except Exception:
-                reasons = []
-            try:
-                warnings = json.loads(r["warnings_json"] or "[]") if "warnings_json" in keys else []
-                if not isinstance(warnings, list):
-                    warnings = []
-            except Exception:
-                warnings = []
-            out[r["task_id"]] = {
-                "owner": r["owner"] if "owner" in keys else "",
-                "thread_id": r["thread_id"] if "thread_id" in keys else "",
-                "name_prefix": r["name_prefix"] if "name_prefix" in keys else "",
-                "last_hater_name": r["last_hater_name"] if "last_hater_name" in keys else "",
-                "time_interval": int(r["time_interval"] or 10) if "time_interval" in keys else 10,
-                "filename": r["filename"] if "filename" in keys else "",
-                "message_count": int(r["message_count"] or 0) if "message_count" in keys else 0,
-                "sent": int(r["sent"] or 0) if "sent" in keys else 0,
-                "dry_run_count": int(r["dry_run_count"] or 0) if "dry_run_count" in keys else 0,
-                "resume_index": int(r["resume_index"] or 0) if "resume_index" in keys else 0,
-                "status": r["status"] if "status" in keys else "paused",
-                "created": r["created"] if "created" in keys else "",
-                "run_since": float(r["run_since"] or 0) if "run_since" in keys else 0.0,
-                "next_run_at": float(r["next_run_at"] or 0) if "next_run_at" in keys else 0.0,
-                "last_error": r["last_error"] if "last_error" in keys else "",
-                "incomplete_reasons": reasons,
-                "warnings": warnings,
-                "missing_txt_file": bool(r["missing_txt_file"]) if "missing_txt_file" in keys else False,
-                "updated_at": float(r["updated_at"] or 0) if "updated_at" in keys else 0.0,
-            }
-        return out
-    finally:
-        conn.close()
-
-
-def load_users():
-    if USERS_FILE.exists():
-        try:
-            data = json.loads(USERS_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-        except Exception:
-            logger.exception("Could not read users.json")
-    return {}
-
-
-USERS = load_users()
-
-
-def save_users():
-    with lock:
-        atomic_json(USERS_FILE, USERS)
-
-
-def ensure_admin_user():
-    with lock:
-        if ADMIN_USERNAME not in USERS:
-            USERS[ADMIN_USERNAME] = {
-                "password_hash": generate_password_hash(ADMIN_PASSWORD),
-                "created": time.time(),
-                "role": "admin",
-            }
-            save_users()
-        else:
-            USERS[ADMIN_USERNAME].setdefault("role", "admin")
-            USERS[ADMIN_USERNAME].setdefault("created", time.time())
-            save_users()
-
-
-ensure_admin_user()
-
-
-def validate_task_record(task_id, task):
-    reasons = []
-    filename = str(task.get("filename", "") or "").strip()
-    msg_count = int(task.get("message_count", 0) or 0)
-    resume_idx = int(task.get("resume_index", 0) or 0)
-    sent_count = int(task.get("sent", 0) or 0)
-    dry_run_count = int(task.get("dry_run_count", 0) or 0)
-
-    # thread_id is genuinely optional; never blocks recovery or marks incomplete.
-    if not filename:
-        reasons.append("missing_filename")
-    else:
-        file_path = UPLOAD_DIR / Path(filename).name
-        if not file_path.exists() or not file_path.is_file():
-            reasons.append("missing_upload_file")
-    if msg_count <= 0:
-        reasons.append("empty_message_lines")
-    if resume_idx < 0 or sent_count < 0 or dry_run_count < 0:
-        reasons.append("invalid_progress_counters")
-    if msg_count > 0 and resume_idx > msg_count:
-        reasons.append("resume_index_out_of_bounds")
-    return reasons
-
-
-def compute_task_warnings(task):
-    warnings = []
-    if not str(task.get("thread_id", "") or "").strip():
-        warnings.append("thread_id_optional_unset")
-    return warnings
-
-
-def _merge_task_records(json_task, sql_task):
-    if not sql_task:
-        return dict(json_task)
-    if not json_task:
-        return dict(sql_task)
-
-    j_upd = float(json_task.get("updated_at", 0) or 0)
-    s_upd = float(sql_task.get("updated_at", 0) or 0)
-    primary = dict(sql_task if s_upd > j_upd else json_task)
-    secondary = dict(json_task if s_upd > j_upd else sql_task)
-
-    for k, v in secondary.items():
-        if primary.get(k) in (None, "", []):
-            primary[k] = v
-
-    j_status = str(json_task.get("status", "") or "").lower()
-    s_status = str(sql_task.get("status", "") or "").lower()
-    if "archived" in (j_status, s_status):
-        primary["status"] = "archived"
-    elif "completed" in (j_status, s_status):
-        primary["status"] = "completed"
-
-    primary["sent"] = max(int(json_task.get("sent", 0) or 0), int(sql_task.get("sent", 0) or 0))
-    primary["dry_run_count"] = max(int(json_task.get("dry_run_count", 0) or 0), int(sql_task.get("dry_run_count", 0) or 0))
-    primary["resume_index"] = max(int(json_task.get("resume_index", 0) or 0), int(sql_task.get("resume_index", 0) or 0))
-    primary["message_count"] = max(int(json_task.get("message_count", 0) or 0), int(sql_task.get("message_count", 0) or 0))
-    primary["updated_at"] = max(j_upd, s_upd)
-    return primary
-
-
-def persist_tasks_locked(now=None):
-    if now is None:
-        now = time.time()
-    tasks_dict = tasks_state.get("tasks", {})
-    for tid, t in tasks_dict.items():
-        reasons = validate_task_record(tid, t)
-        t["incomplete_reasons"] = reasons
-        t["warnings"] = compute_task_warnings(t)
-        t["missing_txt_file"] = ("missing_upload_file" in reasons or "missing_filename" in reasons)
-        t["updated_at"] = now
-    write_sqlite_tasks_tx(tasks_dict, now)
-    atomic_json(STATE_FILE, tasks_state)
-
-
-def build_recovery_report(tasks_dict):
-    saved_tasks = []
-    incomplete_tasks = []
-    missing_txt_tasks = []
-    paused_after_restart = []
-    scheduled_after_restart = []
-    skipped_terminal = []
-
-    for tid, t in tasks_dict.items():
-        reasons = list(t.get("incomplete_reasons", []) or [])
-        warnings = list(t.get("warnings", []) or [])
-        missing_txt = bool(t.get("missing_txt_file")) or ("missing_upload_file" in reasons or "missing_filename" in reasons)
-        status = str(t.get("status", "paused") or "paused").lower()
-        entry = {
-            "task_id": tid,
-            "owner": t.get("owner", ""),
-            "thread_id": t.get("thread_id", ""),
-            "filename": t.get("filename", ""),
-            "status": status,
-            "message_count": int(t.get("message_count", 0) or 0),
-            "sent": int(t.get("sent", 0) or 0),
-            "dry_run_count": int(t.get("dry_run_count", 0) or 0),
-            "resume_index": int(t.get("resume_index", 0) or 0),
-            "reasons": reasons,
-            "warnings": warnings,
-        }
-        saved_tasks.append(entry)
-        if missing_txt:
-            missing_txt_tasks.append(entry)
-        if status in ("archived", "completed"):
-            skipped_terminal.append(entry)
-        elif reasons or status == "incomplete_record":
-            incomplete_tasks.append(entry)
-        elif status in ("scheduled", "queued"):
-            scheduled_after_restart.append(entry)
-        else:
-            paused_after_restart.append(entry)
-
-    return {
-        "saved_tasks": saved_tasks,
-        "incomplete_tasks": incomplete_tasks,
-        "missing_txt_tasks": missing_txt_tasks,
-        "paused_after_restart": paused_after_restart,
-        "scheduled_after_restart": scheduled_after_restart,
-        "skipped_terminal": skipped_terminal,
-        "recovered_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-    }
-
-
-def load_state():
-    json_tasks = {}
-    if STATE_FILE.exists():
-        try:
-            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("tasks"), dict):
-                json_tasks = data["tasks"]
-            else:
-                logger.warning("state.json format invalid; falling back to SQLite")
-        except Exception:
-            backup = DATA_DIR / f"state_corrupt_{int(time.time())}.json"
-            try:
-                os.replace(STATE_FILE, backup)
-            except OSError:
-                pass
-            logger.exception("Could not read state.json; backed up and falling back to SQLite")
-
-    sql_tasks = load_tasks_from_sqlite()
-    all_ids = list(dict.fromkeys(list(json_tasks.keys()) + list(sql_tasks.keys())))
-
-    merged_tasks = {}
-    now = time.time()
-    for tid in all_ids:
-        task = _merge_task_records(json_tasks.get(tid), sql_tasks.get(tid))
-        status = str(task.get("status", "paused") or "paused").lower()
-        reasons = validate_task_record(tid, task)
-        task["incomplete_reasons"] = reasons
-        task["warnings"] = compute_task_warnings(task)
-        task["missing_txt_file"] = ("missing_upload_file" in reasons or "missing_filename" in reasons)
-        task["run_since"] = 0
-
-        # Never mark tasks as running on restart.
-        if status in ("archived", "completed"):
-            task["status"] = status
-        elif reasons or status == "incomplete_record":
-            task["status"] = "incomplete_record"
-            task["last_error"] = "Incomplete record: " + ", ".join(reasons) if reasons else "Incomplete record"
-        elif status == "paused":
-            task["status"] = "paused"
-        elif AUTO_RESUME_ON_STARTUP and status in ("scheduled", "queued", "running", "paused_after_restart"):
-            task["status"] = "scheduled"
-            task["next_run_at"] = now
-        else:
-            task["status"] = "paused_after_restart"
-
-        merged_tasks[tid] = task
-
-    report = build_recovery_report(merged_tasks)
-    RECOVERY_REPORT.clear()
-    RECOVERY_REPORT.update(report)
-
-    logger.info(
-        "Startup recovery complete: saved=%d, scheduled=%d, paused_after_restart=%d, incomplete=%d, missing_txt=%d, terminal=%d",
-        len(report["saved_tasks"]),
-        len(report["scheduled_after_restart"]),
-        len(report["paused_after_restart"]),
-        len(report["incomplete_tasks"]),
-        len(report["missing_txt_tasks"]),
-        len(report["skipped_terminal"]),
+def _derive_key_bytes() -> bytes:
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        FIXED_TOKEN_KEY.encode("utf-8"),
+        b"prince_x_affan_token_salt_v1",
+        200_000,
+        dklen=32,
     )
-    return {"tasks": merged_tasks}
 
 
-tasks_state = load_state()
+def _get_fernet():
+    if not _HAS_FERNET:
+        return None
+    return Fernet(base64.urlsafe_b64encode(_derive_key_bytes()))
 
 
-def save_state():
-    with lock:
-        persist_tasks_locked(time.time())
-        RECOVERY_REPORT.clear()
-        RECOVERY_REPORT.update(build_recovery_report(tasks_state.get("tasks", {})))
+def encrypt_token(token: str) -> str:
+    if not token:
+        return ""
+    f = _get_fernet()
+    if f is not None:
+        return "fernet:" + f.encrypt(token.encode("utf-8")).decode("utf-8")
+    key = _derive_key_bytes()
+    nonce = os.urandom(16)
+    data = token.encode("utf-8")
+    stream = bytearray()
+    counter = 0
+    while len(stream) < len(data):
+        block = hashlib.sha256(key + nonce + counter.to_bytes(4, "big")).digest()
+        stream.extend(block)
+        counter += 1
+    cipher = bytes(b ^ s for b, s in zip(data, stream[: len(data)]))
+    tag = hmac.new(key, nonce + cipher, hashlib.sha256).digest()
+    return "hmac:" + base64.urlsafe_b64encode(nonce + tag + cipher).decode("utf-8")
 
 
-save_state()
+def decrypt_token(blob: str) -> str:
+    if not blob:
+        return ""
+    if blob.startswith("fernet:"):
+        f = _get_fernet()
+        if f is None:
+            return "[ENCRYPTED_TOKEN_UNAVAILABLE]"
+        try:
+            return f.decrypt(blob[len("fernet:") :].encode("utf-8")).decode("utf-8")
+        except Exception:
+            return "[DECRYPT_ERROR]"
+    if blob.startswith("hmac:"):
+        try:
+            raw = base64.urlsafe_b64decode(blob[len("hmac:") :].encode("utf-8"))
+            nonce, tag, cipher = raw[:16], raw[16:48], raw[48:]
+            key = _derive_key_bytes()
+            expected = hmac.new(key, nonce + cipher, hashlib.sha256).digest()
+            if not hmac.compare_digest(tag, expected):
+                return "[INTEGRITY_ERROR]"
+            stream = bytearray()
+            counter = 0
+            while len(stream) < len(cipher):
+                block = hashlib.sha256(key + nonce + counter.to_bytes(4, "big")).digest()
+                stream.extend(block)
+                counter += 1
+            plain = bytes(b ^ s for b, s in zip(cipher, stream[: len(cipher)]))
+            return plain.decode("utf-8")
+        except Exception:
+            return "[DECRYPT_ERROR]"
+    return blob
 
 
-def read_task_lines(task):
-    fname = str(task.get("filename", "") or "").strip()
-    if not fname:
-        return []
-    path = UPLOAD_DIR / Path(fname).name
-    if not path.exists() or not path.is_file():
-        return []
-    return [line.strip() for line in path.read_text(encoding="utf-8", errors="ignore").splitlines() if line.strip()]
+def mask_token(blob: str) -> str:
+    token = decrypt_token(blob)
+    if not token:
+        return "NONE"
+    if token.startswith("[") and token.endswith("]"):
+        return token
+    if len(token) <= 8:
+        return "*" * len(token)
+    return f"{token[:4]}...{token[-4:]}"
 
 
-def dispatch_authorized_message(task_id, task, message_text):
-    """Authorized messaging service hook. Uses dry-run if no webhook URL is configured."""
-    if FB_DRY_RUN or not MESSAGING_WEBHOOK_URL:
-        return True, "DRY_RUN_OK"
-    payload = json.dumps({
-        "task_id": task_id,
-        "owner": task.get("owner", ""),
-        "thread_id": task.get("thread_id", "") or None,
-        "message": message_text,
-    }).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    if MESSAGING_AUTH_TOKEN:
-        headers["Authorization"] = f"Bearer {MESSAGING_AUTH_TOKEN}"
-    req = urlrequest.Request(MESSAGING_WEBHOOK_URL, data=payload, headers=headers, method="POST")
+def now_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def format_uptime(sec: int) -> str:
+    sec = max(0, int(sec))
+    d = sec // 86400
+    h = (sec % 86400) // 3600
+    m = (sec % 3600) // 60
+    s = sec % 60
+    parts = []
+    if d:
+        parts.append(f"{d}D")
+    if h:
+        parts.append(f"{h}H")
+    if m:
+        parts.append(f"{m}M")
+    parts.append(f"{s}S")
+    return " ".join(parts)
+
+
+def normalize_state(raw_status: str) -> str:
+    s = (raw_status or "").strip().upper()
+    mapping = {
+        "RUNNING": "RUNNING",
+        "STOPPED": "STOPPED",
+        "INTERRUPTED": "INTERRUPTED",
+        "COMPLETED": "COMPLETED",
+        "ERROR": "ERROR",
+    }
+    return mapping.get(s, "STOPPED")
+
+
+def get_db():
+    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def _table_columns(conn, table_name: str) -> set:
+    rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    return {r["name"] for r in rows}
+
+
+def _ensure_column(conn, table_name: str, column_name: str, ddl: str):
+    if column_name not in _table_columns(conn, table_name):
+        conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {ddl}")
+
+
+def init_db():
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT UNIQUE NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'user',
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    last_login TEXT
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS bots (
+                    thread_key TEXT PRIMARY KEY,
+                    task_id TEXT UNIQUE,
+                    user_id INTEGER,
+                    thread_id TEXT,
+                    token TEXT,
+                    token_encrypted TEXT,
+                    prefix TEXT,
+                    bot_name TEXT,
+                    start_time TEXT,
+                    created_at TEXT,
+                    updated_at TEXT,
+                    status TEXT,
+                    message_count INTEGER DEFAULT 0,
+                    dry_run_count INTEGER DEFAULT 0,
+                    last_message TEXT,
+                    last_activity TEXT,
+                    delay INTEGER DEFAULT 5,
+                    config_json TEXT DEFAULT '{}',
+                    history_json TEXT DEFAULT '[]',
+                    recovery_reviewed_at TEXT,
+                    session_id TEXT
+                )
+                """
+            )
+            _ensure_column(conn, "bots", "task_id", "task_id TEXT")
+            _ensure_column(conn, "bots", "user_id", "user_id INTEGER")
+            _ensure_column(conn, "bots", "token_encrypted", "token_encrypted TEXT")
+            _ensure_column(conn, "bots", "created_at", "created_at TEXT")
+            _ensure_column(conn, "bots", "updated_at", "updated_at TEXT")
+            _ensure_column(conn, "bots", "last_activity", "last_activity TEXT")
+            _ensure_column(conn, "bots", "delay", "delay INTEGER DEFAULT 5")
+            _ensure_column(conn, "bots", "config_json", "config_json TEXT DEFAULT '{}'")
+            _ensure_column(conn, "bots", "history_json", "history_json TEXT DEFAULT '[]'")
+            _ensure_column(conn, "bots", "recovery_reviewed_at", "recovery_reviewed_at TEXT")
+            _ensure_column(conn, "bots", "dry_run_count", "dry_run_count INTEGER DEFAULT 0")
+
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_bots_task_id ON bots(task_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_bots_user_id ON bots(user_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_bots_status ON bots(status)")
+
+            ts = now_str()
+            admin_exists = conn.execute(
+                "SELECT id FROM users WHERE LOWER(username) = LOWER(?)",
+                (DEFAULT_ADMIN_USERNAME,),
+            ).fetchone()
+            if not admin_exists:
+                conn.execute(
+                    """
+                    INSERT INTO users (username, password_hash, role, is_active, created_at, last_login)
+                    VALUES (?, ?, 'admin', 1, ?, NULL)
+                    """,
+                    (DEFAULT_ADMIN_USERNAME, generate_password_hash(DEFAULT_ADMIN_PASSWORD), ts),
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def append_history_entry(conn, thread_key: str, event: str, detail: str = ""):
+    row = conn.execute("SELECT history_json FROM bots WHERE thread_key = ?", (thread_key,)).fetchone()
+    history = []
+    if row and row["history_json"]:
+        try:
+            history = json.loads(row["history_json"])
+            if not isinstance(history, list):
+                history = []
+        except Exception:
+            history = []
+    history.append({"ts": now_str(), "event": event, "detail": detail})
+    conn.execute(
+        "UPDATE bots SET history_json = ?, updated_at = ? WHERE thread_key = ?",
+        (json.dumps(history[-100:]), now_str(), thread_key),
+    )
+
+
+def upsert_task_record(
+    thread_key, task_id, user_id, token, thread_id, prefix, bot_name,
+    delay, session_id, messages_count, mode,
+):
+    ts = now_str()
+    enc_token = encrypt_token(token)
+    config = {
+        "mode": mode,
+        "delay": delay,
+        "message_count_in_file": messages_count,
+        "thread_id": thread_id,
+        "prefix": prefix,
+        "bot_name": bot_name,
+    }
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT task_id, created_at, history_json FROM bots WHERE thread_key = ?",
+                (thread_key,),
+            ).fetchone()
+            if existing:
+                final_task_id = existing["task_id"] or task_id
+                created_at = existing["created_at"] or ts
+                try:
+                    hist = json.loads(existing["history_json"] or "[]")
+                    if not isinstance(hist, list):
+                        hist = []
+                except Exception:
+                    hist = []
+                hist.append({"ts": ts, "event": "RUNNING", "detail": f"Active (delay={delay}s)"})
+                conn.execute(
+                    """
+                    UPDATE bots
+                    SET task_id = ?, user_id = ?, thread_id = ?, token = '[ENCRYPTED]',
+                        token_encrypted = ?, prefix = ?, bot_name = ?, start_time = ?,
+                        created_at = ?, updated_at = ?, status = 'RUNNING', last_activity = ?,
+                        delay = ?, config_json = ?, history_json = ?, session_id = ?
+                    WHERE thread_key = ?
+                    """,
+                    (
+                        final_task_id, user_id, thread_id, enc_token, prefix, bot_name,
+                        ts, created_at, ts, ts, delay, json.dumps(config),
+                        json.dumps(hist[-100:]), session_id, thread_key,
+                    ),
+                )
+            else:
+                initial_history = [{"ts": ts, "event": "CREATED", "detail": f"Task initialized ({mode}, delay={delay}s)"}]
+                conn.execute(
+                    """
+                    INSERT INTO bots (
+                        thread_key, task_id, user_id, thread_id, token, token_encrypted,
+                        prefix, bot_name, start_time, created_at, updated_at, status,
+                        message_count, dry_run_count, last_message, last_activity, delay,
+                        config_json, history_json, recovery_reviewed_at, session_id
+                    ) VALUES (?, ?, ?, ?, '[ENCRYPTED]', ?, ?, ?, ?, ?, ?, 'RUNNING', 0, 0, '', ?, ?, ?, ?, NULL, ?)
+                    """,
+                    (
+                        thread_key, task_id, user_id, thread_id, enc_token, prefix, bot_name,
+                        ts, ts, ts, ts, delay, json.dumps(config), json.dumps(initial_history), session_id,
+                    ),
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def _sleep_interruptible(thread_key: str, seconds: int):
+    ev = stop_events.get(thread_key)
+    deadline = time.time() + max(1, int(seconds))
+    while time.time() < deadline:
+        if not active_threads.get(thread_key, False):
+            return
+        if ev and ev.is_set():
+            return
+        time.sleep(min(0.5, max(0.05, deadline - time.time())))
+
+
+def start_task_thread(
+    token, thread_id, prefix, delay, messages, thread_key, bot_name, session_id,
+    user_id=None, task_id=None, mode="single", allow_resume=False,
+):
+    with SPAWN_LOCK:
+        if active_threads.get(thread_key):
+            return False
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                existing = conn.execute("SELECT status FROM bots WHERE thread_key = ?", (thread_key,)).fetchone()
+                if existing:
+                    st = normalize_state(existing["status"])
+                    if st in NON_RESTARTABLE_STATES:
+                        return False
+                    if st == "INTERRUPTED" and not allow_resume:
+                        return False
+            finally:
+                conn.close()
+        ev = threading.Event()
+        stop_events[thread_key] = ev
+        active_threads[thread_key] = True
+        threading.Thread(
+            target=message_sender,
+            args=(token, thread_id, prefix, delay, messages, thread_key, bot_name, session_id),
+            kwargs={"user_id": user_id, "task_id": task_id, "mode": mode},
+            daemon=True,
+        ).start()
+        return True
+
+
+def _current_task_config(
+    thread_key: str, fallback_token: str, fallback_thread_id: str,
+    fallback_prefix: str, fallback_delay: int, fallback_bot_name: str, fallback_messages: list,
+):
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            row = conn.execute(
+                "SELECT thread_id, token_encrypted, token, prefix, bot_name, delay, config_json FROM bots WHERE thread_key = ?",
+                (thread_key,),
+            ).fetchone()
+        finally:
+            conn.close()
+    if not row:
+        return fallback_token, fallback_thread_id, fallback_prefix, fallback_delay, fallback_bot_name, fallback_messages
+    dec = decrypt_token(row["token_encrypted"] or row["token"] or "")
+    token = dec if (dec and not dec.startswith("[")) else fallback_token
+    thread_id = (row["thread_id"] or fallback_thread_id or "").strip()
+    prefix = row["prefix"] if row["prefix"] is not None else fallback_prefix
+    bot_name = row["bot_name"] or fallback_bot_name
+    delay = max(1, int(row["delay"] or fallback_delay or 5))
+    msgs = load_saved_messages(thread_key) or fallback_messages
+    return token, thread_id, prefix, delay, bot_name, msgs
+
+
+def message_sender(
+    token, thread_id, prefix, delay, messages, thread_key, bot_name, session_id,
+    user_id=None, task_id=None, mode="single",
+):
+    task_id = task_id or f"TASK-{uuid.uuid4().hex[:12].upper()}"
+    upsert_task_record(
+        thread_key, task_id, user_id, token, thread_id, prefix, bot_name,
+        delay, session_id, len(messages), mode,
+    )
+
+    manual_stop = False
+    error_occurred = False
+    last_err = ""
+    ev = stop_events.get(thread_key)
     try:
-        with urlrequest.urlopen(req, timeout=15) as resp:
-            body = resp.read().decode("utf-8", errors="ignore")[:200]
-            return 200 <= resp.status < 300, body or "OK"
-    except urlerror.HTTPError as e:
-        return False, f"HTTP_{e.code}: {e.read().decode('utf-8', errors='ignore')[:160]}"
-    except Exception as e:
-        return False, str(e)[:160]
+        while active_threads.get(thread_key, False) and not (ev and ev.is_set()):
+            token, thread_id, prefix, delay, bot_name, messages = _current_task_config(
+                thread_key, token, thread_id, prefix, delay, bot_name, messages
+            )
+            if not messages:
+                break
+            for msg in messages:
+                if not active_threads.get(thread_key, False) or (ev and ev.is_set()):
+                    manual_stop = True
+                    break
+                token, thread_id, prefix, delay, bot_name, _ = _current_task_config(
+                    thread_key, token, thread_id, prefix, delay, bot_name, messages
+                )
+                full_message = f"{prefix} {msg}".strip()
+                if FB_DRY_RUN:
+                    ts = now_str()
+                    with DB_LOCK:
+                        conn = get_db()
+                        try:
+                            conn.execute("BEGIN IMMEDIATE")
+                            conn.execute(
+                                """
+                                UPDATE bots
+                                SET dry_run_count = COALESCE(dry_run_count, 0) + 1,
+                                    last_activity = ?, updated_at = ?
+                                WHERE thread_key = ?
+                                """,
+                                (ts, ts, thread_key),
+                            )
+                            append_history_entry(conn, thread_key, "DRY_RUN", full_message[:100])
+                            conn.commit()
+                        finally:
+                            conn.close()
+                    _sleep_interruptible(thread_key, delay)
+                    continue
+                try:
+                    url = f"https://graph.facebook.com/v15.0/t_{thread_id}/"
+                    payload = {"access_token": token, "message": full_message, "client": "mercury"}
+                    resp = requests.post(url, data=payload, headers=HEADERS, timeout=20)
+                    ts = now_str()
+                    with DB_LOCK:
+                        conn = get_db()
+                        try:
+                            conn.execute("BEGIN IMMEDIATE")
+                            if resp.ok:
+                                conn.execute(
+                                    """
+                                    UPDATE bots
+                                    SET message_count = COALESCE(message_count, 0) + 1,
+                                        last_message = ?, last_activity = ?, updated_at = ?
+                                    WHERE thread_key = ?
+                                    """,
+                                    (ts, ts, ts, thread_key),
+                                )
+                                print(f"[{task_id}] Sent: {full_message}")
+                            else:
+                                last_err = f"HTTP {resp.status_code}"
+                                append_history_entry(conn, thread_key, "API_WARN", last_err)
+                                print(f"[{task_id}] Failed ({resp.status_code}): {full_message}")
+                            conn.commit()
+                        finally:
+                            conn.close()
+                    _sleep_interruptible(thread_key, delay)
+                except Exception as exc:
+                    last_err = str(exc)[:180]
+                    with DB_LOCK:
+                        conn = get_db()
+                        try:
+                            conn.execute("BEGIN IMMEDIATE")
+                            append_history_entry(conn, thread_key, "RETRY_WAIT", last_err)
+                            conn.commit()
+                        finally:
+                            conn.close()
+                    print(f"[{task_id}] Error: {last_err}")
+                    _sleep_interruptible(thread_key, 20)
+                if not active_threads.get(thread_key, False) or (ev and ev.is_set()):
+                    manual_stop = True
+                    break
+    except Exception as exc:
+        error_occurred = True
+        last_err = str(exc)[:200]
+
+    is_restarting = thread_key in task_restarting
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            current = conn.execute("SELECT status FROM bots WHERE thread_key = ?", (thread_key,)).fetchone()
+            db_state = normalize_state(current["status"]) if current else "INTERRUPTED"
+            if is_restarting:
+                final_state = "RUNNING"
+            elif db_state == "STOPPED" or manual_stop:
+                final_state = "STOPPED"
+            elif error_occurred:
+                final_state = "ERROR"
+            else:
+                final_state = "INTERRUPTED"
+            ts = now_str()
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE bots SET status = ?, updated_at = ?, last_activity = ? WHERE thread_key = ?",
+                (final_state, ts, ts, thread_key),
+            )
+            append_history_entry(
+                conn, thread_key,
+                "RESTARTING" if is_restarting else final_state,
+                last_err or "Worker cycle finished",
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    active_threads.pop(thread_key, None)
 
 
-def sending_worker(task_id):
-    if not WORKER_SEMAPHORE.acquire(blocking=False):
-        with lock:
-            t = tasks_state["tasks"].get(task_id)
-            if t and t.get("status") not in ("archived", "completed", "paused"):
-                t["status"] = "scheduled"
-                t["next_run_at"] = time.time() + 2
-                save_state()
+def recover_tasks_on_startup():
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            rows = conn.execute(
+                """
+                SELECT thread_key, task_id, user_id, thread_id, prefix, bot_name,
+                       delay, session_id, token_encrypted, token, config_json
+                FROM bots
+                WHERE UPPER(COALESCE(status, '')) IN ('RUNNING', 'INTERRUPTED')
+                """
+            ).fetchall()
+            to_resume = [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    if not AUTO_RESUME_ON_STARTUP or not to_resume:
         return
 
-    try:
-        with lock:
-            task = tasks_state["tasks"].get(task_id)
-            if not task or task.get("status") in ("archived", "completed", "paused"):
-                return
-            reasons = validate_task_record(task_id, task)
-            if reasons:
-                task["incomplete_reasons"] = reasons
-                task["missing_txt_file"] = ("missing_upload_file" in reasons or "missing_filename" in reasons)
-                task["status"] = "incomplete_record"
-                task["run_since"] = 0
-                task["last_error"] = "Incomplete record: " + ", ".join(reasons)
-                save_state()
-                return
-            task["status"] = "running"
-            task["run_since"] = time.time()
-            task["last_error"] = ""
-            snapshot = dict(task)
-            save_state()
+    def _spawn_resumed():
+        for r in to_resume:
+            tk = r["thread_key"]
+            token = decrypt_token(r["token_encrypted"] or r["token"] or "")
+            messages = load_saved_messages(tk)
+            if not token or token.startswith("[") or not messages:
+                with DB_LOCK:
+                    conn = get_db()
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        conn.execute(
+                            "UPDATE bots SET status = 'INTERRUPTED', updated_at = ? WHERE thread_key = ?",
+                            (now_str(), tk),
+                        )
+                        append_history_entry(
+                            conn, tk, "AUTO_RESUME_SKIPPED",
+                            f"token={token or 'EMPTY'}, msgs={len(messages)}",
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                continue
+            mode = "single"
+            try:
+                cfg = json.loads(r["config_json"] or "{}")
+                mode = cfg.get("mode") or "single"
+            except Exception:
+                pass
+            start_task_thread(
+                token=token, thread_id=r["thread_id"], prefix=r["prefix"] or "",
+                delay=max(1, int(r["delay"] or 5)), messages=messages, thread_key=tk,
+                bot_name=r["bot_name"] or "AuraBot", session_id=r["session_id"] or "auto-resume",
+                user_id=r["user_id"], task_id=r["task_id"], mode=mode, allow_resume=True,
+            )
+            time.sleep(0.5)
 
-        lines = read_task_lines(snapshot)
-        if not lines:
-            with lock:
-                t = tasks_state["tasks"].get(task_id)
-                if t and t.get("status") not in ("archived", "completed", "paused"):
-                    t["status"] = "incomplete_record"
-                    t["incomplete_reasons"] = ["empty_message_lines"]
-                    t["run_since"] = 0
-                    save_state()
-            return
-
-        resume_idx = int(snapshot.get("resume_index", 0) or 0)
-        if resume_idx >= len(lines):
-            resume_idx = 0
-
-        prefix = str(snapshot.get("name_prefix", "") or "").strip()
-        suffix = str(snapshot.get("last_hater_name", "") or "").strip()
-        msg_text = " ".join(p for p in (prefix, lines[resume_idx], suffix) if p)
-        interval = max(1, min(int(snapshot.get("time_interval", 10) or 10), 86400))
-
-        ok, info = dispatch_authorized_message(task_id, snapshot, msg_text)
-        now = time.time()
-
-        with lock:
-            t = tasks_state["tasks"].get(task_id)
-            if not t:
-                return
-            t["run_since"] = 0
-            if t.get("status") in ("archived", "completed", "paused"):
-                save_state()
-                return
-            if ok and info == "DRY_RUN_OK":
-                # Dry-run never increments real sent counter or consumes resume_index.
-                t["dry_run_count"] = int(t.get("dry_run_count", 0) or 0) + 1
-                t["status"] = "scheduled"
-                t["next_run_at"] = now + interval
-                t["last_error"] = "Dry-run only: no message delivered."
-            elif ok:
-                t["sent"] = int(t.get("sent", 0) or 0) + 1
-                next_idx = resume_idx + 1
-                if next_idx >= len(lines):
-                    t["resume_index"] = len(lines)
-                    t["status"] = "completed"
-                    t["next_run_at"] = 0
-                    t["last_error"] = ""
-                else:
-                    t["resume_index"] = next_idx
-                    t["status"] = "scheduled"
-                    t["next_run_at"] = now + interval
-                    t["last_error"] = ""
-            else:
-                t["status"] = "scheduled"
-                t["next_run_at"] = now + max(interval, 15)
-                t["last_error"] = f"Dispatch retry: {info}"
-            save_state()
-    finally:
-        with lock:
-            ACTIVE_WORKERS.discard(task_id)
-        WORKER_SEMAPHORE.release()
+    threading.Thread(target=_spawn_resumed, daemon=True, name="fb-auto-resume").start()
 
 
-def task_scheduler_worker():
-    while True:
+init_db()
+recover_tasks_on_startup()
+
+
+def get_current_user():
+    uid = session.get("user_id")
+    if not uid:
+        return None
+    with DB_LOCK:
+        conn = get_db()
         try:
-            now = time.time()
-            due_ids = []
-            with lock:
-                for tid, t in tasks_state.get("tasks", {}).items():
-                    if tid in ACTIVE_WORKERS:
-                        continue
-                    status = str(t.get("status", "paused") or "paused").lower()
-                    if status in ("archived", "completed", "paused", "incomplete_record"):
-                        continue
-                    if status == "queued":
-                        t["status"] = "scheduled"
-                        t["next_run_at"] = now
-                    next_run = float(t.get("next_run_at", 0) or 0)
-                    if next_run <= now:
-                        ACTIVE_WORKERS.add(tid)
-                        due_ids.append(tid)
-
-            for tid in due_ids:
-                threading.Thread(target=sending_worker, args=(tid,), daemon=True).start()
-        except Exception:
-            logger.exception("Task scheduler tick error")
-        time.sleep(2)
+            user = conn.execute(
+                "SELECT id, username, role, is_active, created_at, last_login FROM users WHERE id = ?",
+                (uid,),
+            ).fetchone()
+            return dict(user) if user and user["is_active"] else None
+        finally:
+            conn.close()
 
 
-def is_admin():
-    username = session.get("user")
-    return bool(username and USERS.get(username, {}).get("role") == "admin")
+def has_any_user() -> bool:
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()
+            return bool(row and row["cnt"] > 0)
+        finally:
+            conn.close()
 
 
-def login_required(fn):
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        if not session.get("user") or session["user"] not in USERS:
-            return jsonify({"error": "Please login first", "login": True}), 401
-        return fn(*args, **kwargs)
-    return wrapper
+def login_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if not get_current_user():
+            session.clear()
+            return redirect("/register" if not has_any_user() else "/login")
+        return f(*args, **kwargs)
+    return decorated
 
 
-def task_view(task_id, task):
-    reasons = list(task.get("incomplete_reasons", []) or [])
-    warnings = list(task.get("warnings", []) or [])
-    active_worker = task_id in ACTIVE_WORKERS
-    return {
-        "task_id": task_id,
-        "owner": task.get("owner", ""),
-        "thread_id": task.get("thread_id", ""),
-        "message_count": int(task.get("message_count", 0) or 0),
-        "sent": int(task.get("sent", 0) or 0),
-        "dry_run_count": int(task.get("dry_run_count", 0) or 0),
-        "resume_index": int(task.get("resume_index", 0) or 0),
-        "time_interval": int(task.get("time_interval", 10) or 10),
-        "next_run_at": float(task.get("next_run_at", 0) or 0),
-        "status": "running" if active_worker else task.get("status", "paused"),
-        "is_worker_active": active_worker,
-        "created": task.get("created", ""),
-        "filename": task.get("filename", ""),
-        "last_error": task.get("last_error", ""),
-        "incomplete_reasons": reasons,
-        "warnings": warnings,
-        "missing_txt_file": bool(task.get("missing_txt_file")) or ("missing_upload_file" in reasons or "missing_filename" in reasons),
+def admin_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        user = get_current_user()
+        if not user:
+            return redirect("/login")
+        if user.get("role") != "admin":
+            return "Forbidden", 403
+        return f(*args, **kwargs)
+    return decorated
+
+
+def compute_counts(rows):
+    counts = {
+        "RUNNING": 0, "STOPPED": 0, "INTERRUPTED": 0, "COMPLETED": 0, "ERROR": 0,
+        "TOTAL": len(rows), "MESSAGES": 0, "DRY_RUN": 0, "LAST_ACTIVITY": "N/A",
     }
+    latest = ""
+    for r in rows:
+        st = normalize_state(r["status"])
+        counts[st] = counts.get(st, 0) + 1
+        counts["MESSAGES"] += int(r["message_count"] or 0)
+        counts["DRY_RUN"] += int(r["dry_run_count"] or 0)
+        act = r["last_activity"] or r["last_message"] or r["updated_at"] or r["start_time"] or ""
+        if act > latest:
+            latest = act
+    if latest:
+        counts["LAST_ACTIVITY"] = latest
+    return counts
 
 
-LOGIN_TEMPLATE = r"""<!doctype html>
-<html lang="en"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>PRINCE AURA+ • Login</title>
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
-<style>
-*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(circle at 20% 10%,#32105e 0,transparent 35%),radial-gradient(circle at 90% 90%,#082c55 0,transparent 35%),#050611;color:#f5f2ff;font-family:Inter,sans-serif}
-.card{width:min(100%,420px);padding:25px;border:1px solid #9b4dff;border-radius:25px;background:linear-gradient(145deg,rgba(26,17,49,.96),rgba(8,14,31,.97));box-shadow:0 0 35px #812cff55, inset 0 0 25px #6c28aa18}
-.logo{height:150px;border-radius:17px;overflow:hidden;border:1px solid #9d5cff;margin-bottom:20px;background:#101020}.logo img{width:100%;height:100%;object-fit:cover}
-h1{text-align:center;font-size:23px;letter-spacing:2px;margin:5px 0;color:#fff;text-shadow:0 0 16px #a34dff}.sub{text-align:center;color:#a9a2c5;font-size:10px;letter-spacing:3px;margin-bottom:22px;font-weight:800}
-label{display:block;font-size:10px;font-weight:900;letter-spacing:1px;color:#bca6ff;margin:12px 0 6px}
-input{width:100%;padding:13px 14px;border-radius:12px;border:1px solid #583b85;background:#090b19;color:#fff;outline:none}input:focus{border-color:#bd75ff;box-shadow:0 0 13px #9b4dff55}
-button{width:100%;padding:13px;border:0;border-radius:12px;background:linear-gradient(100deg,#7929d8,#2869d9);color:white;font-weight:900;letter-spacing:1px;margin-top:13px;box-shadow:0 5px 20px #6e37d955}
-.alt{background:transparent;border:1px solid #784bb0}.switch{text-align:center;color:#aaa2c5;font-size:12px;margin-top:17px}.switch a{color:#d6a4ff;font-weight:900;cursor:pointer}.err{display:none;padding:10px;border:1px solid #ff547b;border-radius:10px;color:#ff9bb1;font-size:11px;text-align:center;margin-bottom:10px}
-</style></head><body><div class="card">
-<div class="logo"><img src="/api/banner" alt="PRINCE AURA+"></div>
-<h1>PRINCE AURA+</h1><div class="sub">SECURE SERVER ACCESS</div><div class="err" id="err"></div>
-<form id="login"><label>USERNAME</label><input id="lu" autocomplete="username" required><label>PASSWORD</label><input id="lp" type="password" autocomplete="current-password" required><button>LOGIN TO DASHBOARD</button></form>
-<form id="adminKey"><label>ADMIN PASSWORD</label><input id="ak" type="password" placeholder="PRINCE_X_AFFAN"><button class="alt">OPEN ADMIN PANEL</button></form>
-<form id="register" style="display:none"><label>NEW USERNAME</label><input id="ru"><label>PASSWORD (MIN 8)</label><input id="rp" type="password"><button>CREATE ACCOUNT</button></form>
-<div class="switch" id="s1">NEW USER? <a onclick="reg()">CREATE ACCOUNT</a></div><div class="switch" id="s2" style="display:none">ALREADY REGISTERED? <a onclick="log()">LOGIN</a></div>
-</div><script>
-const err=m=>{let e=document.getElementById('err');e.textContent=m;e.style.display='block'};
-function reg(){login.style.display=adminKey.style.display=s1.style.display='none';register.style.display=s2.style.display='block';err('')}
-function log(){register.style.display=s2.style.display='none';login.style.display=adminKey.style.display=s1.style.display='block';err('')}
-login.onsubmit=async e=>{e.preventDefault();let d=new URLSearchParams({username:lu.value.trim(),password:lp.value});let r=await fetch('/api/login',{method:'POST',body:d});let j=await r.json();if(r.ok)location.href='/';else err(j.error||'LOGIN FAILED')};
-adminKey.onsubmit=async e=>{e.preventDefault();let r=await fetch('/api/admin_login',{method:'POST',body:new URLSearchParams({admin_password:ak.value})});let j=await r.json();if(r.ok)location.href='/';else err(j.error||'INVALID PASSWORD')};
-register.onsubmit=async e=>{e.preventDefault();let r=await fetch('/api/register',{method:'POST',body:new URLSearchParams({username:ru.value.trim(),password:rp.value})});let j=await r.json();if(r.ok)location.href='/';else err(j.error||'REGISTER FAILED')};
-</script></body></html>"""
-
-
-DASHBOARD_TEMPLATE = r"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>PRINCE AURA+ Dashboard</title>
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
-<style>
-:root{--bg:#070812;--panel:#111326;--panel2:#171a33;--purple:#a855f7;--blue:#4287ff;--pink:#ed4dff;--text:#f4f1ff;--muted:#a09bbd}
-*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}html,body{margin:0;height:100%;font-family:Inter,sans-serif;background:var(--bg);color:var(--text);text-transform:uppercase}
-body:before{content:"";position:fixed;inset:0;pointer-events:none;background:radial-gradient(circle at 8% 8%,#7025b52a,transparent 32%),radial-gradient(circle at 90% 85%,#1266b52b,transparent 34%);z-index:0}
-.app{position:relative;z-index:1;height:100%;overflow:auto;padding:14px 13px 92px;max-width:850px;margin:auto}
-.header{display:flex;align-items:center;justify-content:space-between;padding:13px 15px;border:1px solid #7545b8;border-radius:17px;background:#111326eF;box-shadow:0 0 20px #8b35df26;margin-bottom:15px}
-.brand{font-size:14px;font-weight:900;letter-spacing:2px;text-align:center;flex:1;text-shadow:0 0 13px #b85cff}.iconbtn{width:37px;height:37px;border:1px solid #a855f7;border-radius:12px;background:#251443;color:#e9c9ff}
-.banner{height:190px;overflow:hidden;border-radius:18px;border:1px solid #9b55ef;box-shadow:0 0 24px #8b35df33;margin-bottom:15px;position:relative;background:#111}.banner img{width:100%;height:100%;object-fit:cover}.banner:after{content:"";position:absolute;inset:40% 0 0;background:linear-gradient(transparent,#080812eF)}.bannertext{position:absolute;z-index:1;bottom:13px;left:10px;right:10px;text-align:center}.bannertext b{font-size:17px;letter-spacing:2px;text-shadow:0 0 12px #b45aff}.bannertext small{display:block;color:#d1b7ff;font-size:9px;letter-spacing:2px;margin-top:5px}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.stat,.panel,.task{background:linear-gradient(145deg,#171a33,#0e1021);border:1px solid #594080;border-radius:16px;box-shadow:inset 0 0 18px #8d45d20c,0 5px 18px #0005}
-.stat{padding:14px;display:flex;align-items:center;gap:11px}.stat i{font-size:19px;color:#c47aff}.label{font-size:9px;color:var(--muted);font-weight:800}.value{font-size:18px;font-weight:900;margin-top:4px}.panel{padding:16px;margin-top:13px}.title{font-size:12px;color:#d5a8ff;font-weight:900;letter-spacing:1px;margin-bottom:13px}
-input,select{width:100%;background:#090b19;color:#fff;border:1px solid #60438b;border-radius:10px;padding:12px;margin:5px 0 10px;outline:none}input:focus,select:focus{border-color:#bd75ff;box-shadow:0 0 12px #9b4dff44}
-.btn{border:1px solid #9c5ce4;background:linear-gradient(100deg,#7428c9,#205bbd);color:white;border-radius:10px;padding:11px 14px;font-size:11px;font-weight:900;width:100%;letter-spacing:1px}.btn.outline{background:transparent;color:#d8b7ff}.btn.danger{background:#381526;border-color:#d84a7b;color:#ffb5cc}
-.nav{position:fixed;z-index:5;bottom:0;left:0;right:0;height:68px;background:#0d0e20f5;border-top:1px solid #68429b;display:flex;justify-content:space-around;align-items:center;backdrop-filter:blur(14px)}
-.nav div{text-align:center;color:#8983a7;font-size:9px;font-weight:900;cursor:pointer}.nav i{display:block;font-size:17px;margin-bottom:4px}.nav .active{color:#d39aff;text-shadow:0 0 12px #a855f7}
-.page{display:none}.page.active{display:block}.task{padding:13px;margin:10px 0}.taskhead{font-weight:900;color:#d6a1ff;font-size:11px;margin-bottom:7px}.line{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid #ffffff12;font-size:10px}.line span:first-child{color:#9189ad}.badge{color:#ffd17b}.twobtn{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
-.modal{display:none;position:fixed;z-index:10;inset:0;background:#000b;padding:18px;overflow:auto}.modalbox{max-width:720px;margin:35px auto;background:#111326;border:1px solid #a855f7;border-radius:18px;padding:17px;box-shadow:0 0 35px #9b4dff44}.modalhead{display:flex;justify-content:space-between;align-items:center;color:#d9aaff;font-weight:900;margin-bottom:14px}.userbox{padding:11px;border:1px solid #493365;border-radius:12px;margin:8px 0;background:#0c0e1e;font-size:10px}.muted{color:#9991b3;font-size:10px}.notice{font-size:10px;color:#d6c6f4;line-height:1.6;border:1px solid #60438b;border-radius:12px;padding:11px;margin-bottom:12px}
-.toast{position:fixed;z-index:20;top:15px;left:50%;transform:translateX(-50%);background:#54208a;color:white;padding:11px 16px;border-radius:10px;display:none;font-size:11px;font-weight:800;max-width:90%}
-@media(min-width:600px){.grid{grid-template-columns:repeat(4,1fr)}.banner{height:235px}}
-</style></head><body>
-<div id="toast" class="toast"></div><main class="app">
-<header class="header"><button class="iconbtn" onclick="logout()"><i class="fa-solid fa-right-from-bracket"></i></button><div class="brand" id="brand">PRINCE AURA+ FB PANEL</div><button class="iconbtn" onclick="openAdmin()"><i class="fa-solid fa-crown"></i></button></header>
-<section class="page active" id="home">
-<div class="banner"><img src="/api/banner" alt="PRINCE"><div class="bannertext"><b>PRINCE AURA+ ENGINE</b><small>NEON CONTROL • PERSISTENT DASHBOARD</small></div></div>
-<div class="grid">
-<div class="stat"><i class="fa-solid fa-envelope"></i><div><div class="label">SAVED RECORDS</div><div class="value" id="sent">0</div></div></div>
-<div class="stat"><i class="fa-solid fa-play-circle"></i><div><div class="label">RUNNING</div><div class="value" id="running">0</div></div></div>
-<div class="stat"><i class="fa-solid fa-pause-circle"></i><div><div class="label">PAUSED / INCOMPLETE</div><div class="value" id="paused">0</div></div></div>
-<div class="stat"><i class="fa-solid fa-clock"></i><div><div class="label">UPTIME</div><div class="value" id="uptime">0S</div></div></div>
-</div><div class="panel" style="text-align:center"><div class="title">✦ SYSTEM STATUS ✦</div><div style="font-size:17px;font-weight:900;color:#d6a1ff">AURA+ ONLINE</div><div class="muted" style="margin-top:7px" id="sysSub">JSON + SQLITE AUTO-MIGRATED • LIVE RUNNING STATS • DRY-RUN & SENT SEPARATED</div></div>
-</section>
-<section class="page" id="broadcast"><div class="panel"><div class="title"><i class="fa-solid fa-folder-plus"></i> SAVE & SCHEDULE TASK</div>
-<div class="notice">Task settings and progress are persisted in JSON and SQLite with auto-migration. Thread ID is optional. Dry-run ticks increment DRY-RUN count without increasing SENT.</div>
-<form id="taskForm"><input name="threadId" placeholder="THREAD / CONVERSATION ID (OPTIONAL)">
-<input name="kidx" placeholder="TASK PREFIX / LABEL">
-<input name="lastHater" placeholder="SECOND LABEL (OPTIONAL)">
-<input name="time" type="number" min="1" max="86400" value="10" placeholder="INTERVAL (SECONDS)">
-<select name="initialStatus"><option value="paused">SAVE AS PAUSED</option><option value="scheduled">SAVE & SCHEDULE</option></select>
-<label class="muted">TEXT FILE FOR TASK</label><input name="txtFile" type="file" accept=".txt" required>
-<button class="btn">SAVE TASK RECORD</button></form></div></section>
-<section class="page" id="manage"><div class="panel"><div class="title">TASK HISTORY</div><button class="btn outline" onclick="loadTasks()">REFRESH RECORDS</button><div id="tasks"></div></div></section>
-</main>
-<nav class="nav"><div class="active" data-page="home" onclick="page('home',this)"><i class="fa-solid fa-house"></i>HOME</div><div data-page="broadcast" onclick="page('broadcast',this)"><i class="fa-solid fa-folder-plus"></i>SAVE</div><div data-page="manage" onclick="page('manage',this)"><i class="fa-solid fa-clock-rotate-left"></i>HISTORY</div></nav>
-<div class="modal" id="adminModal"><div class="modalbox"><div class="modalhead"><span><i class="fa-solid fa-crown"></i> CENTRAL ADMIN PANEL</span><button class="iconbtn" onclick="closeAdmin()">✕</button></div>
-<div id="adminBody"><input id="panelPass" type="password" placeholder="ADMIN PANEL PASSWORD"><button class="btn" onclick="unlockAdmin()">UNLOCK ADMIN PANEL</button></div></div></div>
-<script>
-const $=s=>document.querySelector(s);
-function toast(m){let t=$('#toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',2600)}
-function page(p,el){document.querySelectorAll('.page').forEach(x=>x.classList.remove('active'));$('#'+p).classList.add('active');document.querySelectorAll('.nav div').forEach(x=>x.classList.remove('active'));el.classList.add('active');if(p==='manage')loadTasks();if(p==='home')loadStats()}
-async function api(url,opts={}){let r=await fetch(url,opts);let j=await r.json();if(!r.ok)throw Error(j.error||'REQUEST FAILED');return j}
-function formBody(obj){return new URLSearchParams(obj)}
-async function loadStats(){try{let s=await api('/api/stats');$('#sent').textContent=s.task_count;$('#running').textContent=s.running;$('#paused').textContent=s.paused;$('#uptime').textContent=s.uptime_sec+'S';$('#brand').textContent=s.user_display;$('#sysSub').textContent=`USERS: ${s.user_count} · SENT: ${s.total_sent} · DRY-RUN: ${s.total_dry_run_count}`}catch(e){toast(e.message)}}
-function safe(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-function taskCards(list){if(!list.length)return '<div class="muted" style="text-align:center;padding:20px">NO SAVED TASK RECORDS</div>';return list.map(t=>`<div class="task"><div class="taskhead">ID: ${safe(t.task_id)} · <span class="badge">${safe(t.status)}</span></div><div class="line"><span>OWNER</span><span>${safe(t.owner)}</span></div><div class="line"><span>THREAD REF</span><span>${safe(t.thread_id||'OPTIONAL (NONE)')}</span></div><div class="line"><span>SENT / LINES</span><span>${safe(t.sent)} / ${safe(t.message_count)}</span></div><div class="line"><span>DRY-RUNS</span><span>${safe(t.dry_run_count||0)}</span></div><div class="line"><span>RESUME IDX</span><span>${safe(t.resume_index)}</span></div><div class="line"><span>FILE</span><span>${safe(t.filename||'—')}</span></div><div class="line"><span>MISSING TXT</span><span>${t.missing_txt_file?'YES':'NO'}</span></div><div class="line"><span>CREATED</span><span>${safe(t.created||'—')}</span></div>${(t.incomplete_reasons&&t.incomplete_reasons.length)?`<div class="line"><span>INCOMPLETE</span><span>${safe(t.incomplete_reasons.join(', '))}</span></div>`:''}<div class="twobtn"><button class="btn outline" onclick="scheduleTask('${safe(t.task_id)}')">SCHEDULE</button><button class="btn outline" onclick="archiveTask('${safe(t.task_id)}')">ARCHIVE</button></div></div>`).join('')}
-async function loadTasks(){try{let r=await api('/api/tasks');$('#tasks').innerHTML=taskCards(r.tasks)}catch(e){toast(e.message)}}
-async function scheduleTask(id){try{let r=await api('/api/schedule_task',{method:'POST',body:formBody({task_id:id})});toast(r.message);loadTasks();loadStats()}catch(e){toast(e.message)}}
-async function archiveTask(id){try{let r=await api('/api/archive_task',{method:'POST',body:formBody({task_id:id})});toast(r.message);loadTasks();loadStats()}catch(e){toast(e.message)}}
-function openAdmin(){$('#adminModal').style.display='block';unlockAdmin()}function closeAdmin(){$('#adminModal').style.display='none'}
-function renderRecoveryReport(rep){
-  if(!rep)return '';
-  const fmt=arr=>!arr.length?'<div class="muted">NONE</div>':arr.map(x=>`<div class="userbox"><b>${safe(x.task_id)}</b> · ${safe(x.status)} · SENT: ${safe(x.sent||0)} · DRY: ${safe(x.dry_run_count||0)} · FILE: ${safe(x.filename||'—')}${(x.reasons&&x.reasons.length)?`<div class="muted">REASONS: ${safe(x.reasons.join(', '))}</div>`:''}</div>`).join('');
-  return `<div class="title" style="margin-top:18px">RECOVERY REPORT (${safe(rep.recovered_at||'—')})</div>` +
-    `<div class="userbox"><b>SAVED:</b> ${rep.saved_tasks.length} · <b>SCHEDULED:</b> ${(rep.scheduled_after_restart||[]).length} · <b>PAUSED AFTER RESTART:</b> ${rep.paused_after_restart.length} · <b>INCOMPLETE:</b> ${rep.incomplete_tasks.length} · <b>MISSING TXT:</b> ${rep.missing_txt_tasks.length}</div>` +
-    `<div class="title" style="margin-top:10px">MISSING TXT FILES (${rep.missing_txt_tasks.length})</div>${fmt(rep.missing_txt_tasks)}` +
-    `<div class="title" style="margin-top:10px">INCOMPLETE RECORDS (${rep.incomplete_tasks.length})</div>${fmt(rep.incomplete_tasks)}` +
-    `<div class="title" style="margin-top:10px">SAVED RECORDS (${rep.saved_tasks.length})</div>${fmt(rep.saved_tasks)}`;
+VIP_CSS = """
+:root {
+  --bg: #04010b; --card: rgba(18, 8, 36, 0.86); --card-2: rgba(33, 13, 64, 0.9);
+  --line: rgba(192, 132, 252, 0.25); --glow: rgba(232, 121, 249, 0.82);
+  --v1: #7c3aed; --v2: #d946ef; --c1: #06b6d4;
+  --text: #faf5ff; --sub: #c4b5fd;
+  --ok: #22c55e; --warn: #f59e0b; --err: #fb7185;
 }
-async function unlockAdmin(){try{let pass=$('#panelPass')?$('#panelPass').value:(sessionStorage.getItem('adminPanelPass')||'');sessionStorage.setItem('adminPanelPass',pass);let r=await api('/api/admin_panel',{method:'POST',body:formBody({panel_password:pass})});let u=r.users.map(x=>`<div class="userbox"><b>${safe(x.username)}</b> · ${safe(x.role)}<div class="muted">CREATED: ${safe(x.created)} · TASKS: ${x.task_count}</div></div>`).join('')||'<div class="muted">NO USERS</div>';$('#adminBody').innerHTML=`<div class="title">REGISTERED USERS (${r.users.length})</div>${u}<div class="title" style="margin-top:18px">CREATE USER ACCOUNT</div><input id="newUser" placeholder="USERNAME"><input id="newPass" type="password" placeholder="PASSWORD (MIN 8)"><button class="btn" onclick="createUser()">CREATE USER</button>${renderRecoveryReport(r.recovery)}<div class="title" style="margin-top:20px">ALL TASK HISTORY (${r.tasks.length})</div><div id="adminTasks">${taskCards(r.tasks)}</div>`}catch(e){toast(e.message)}}
-async function createUser(){try{let r=await api('/api/admin_create_user',{method:'POST',body:formBody({username:$('#newUser').value.trim(),password:$('#newPass').value})});toast(r.message);unlockAdmin()}catch(e){toast(e.message)}}
-async function logout(){try{await api('/api/logout',{method:'POST'})}finally{location.reload()}}
-$('#taskForm').onsubmit=async e=>{e.preventDefault();try{let r=await api('/api/save_task',{method:'POST',body:new FormData(e.target)});toast(r.message);e.target.reset();loadStats();page('manage',document.querySelector('[data-page="manage"]'))}catch(x){toast(x.message)}};
-loadStats();setInterval(loadStats,15000);
-</script></body></html>"""
+* { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; }
+body {
+  min-height: 100vh; color: var(--text); padding: 20px 14px 104px; overflow-x: hidden;
+  background:
+    radial-gradient(950px 520px at 8% -8%, rgba(124,58,237,.38), transparent 60%),
+    radial-gradient(800px 480px at 94% 6%, rgba(217,70,239,.28), transparent 60%),
+    radial-gradient(850px 620px at 50% 112%, rgba(6,182,212,.18), transparent 65%), var(--bg);
+}
+.aura-grid {
+  position: fixed; inset: 0; pointer-events: none; z-index: 0;
+  background-image: linear-gradient(rgba(192,132,252,.045) 1px, transparent 1px),
+                    linear-gradient(90deg, rgba(192,132,252,.045) 1px, transparent 1px);
+  background-size: 38px 38px;
+}
+.wrap { position: relative; z-index: 1; max-width: 1040px; margin: 0 auto; }
+.topbar {
+  position: relative; overflow: hidden; border-radius: 26px; padding: 20px 24px; margin-bottom: 18px;
+  background: linear-gradient(125deg, rgba(38,12,78,.95), rgba(13,5,28,.96) 55%, rgba(7,35,58,.88));
+  border: 1px solid var(--glow); box-shadow: 0 0 46px rgba(124,58,237,.34), 0 22px 54px rgba(0,0,0,.6);
+  display: flex; flex-wrap: wrap; gap: 14px; justify-content: space-between; align-items: center;
+}
+.brand { display: flex; align-items: center; gap: 14px; }
+.sigil {
+  width: 54px; height: 54px; border-radius: 18px; display: grid; place-items: center; font-size: 25px;
+  background: linear-gradient(135deg, var(--v1), var(--v2), var(--c1)); box-shadow: 0 0 28px rgba(217,70,239,.7);
+}
+.brand h1 { font-size: 22px; font-weight: 900; letter-spacing: 2.2px; background: linear-gradient(90deg, #fff, #f5d0fe, #67e8f9); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+.brand p { font-size: 11px; color: var(--sub); letter-spacing: 1.3px; text-transform: uppercase; margin-top: 3px; }
+.badges { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.tag { padding: 6px 13px; border-radius: 999px; font-size: 11px; font-weight: 800; background: var(--card-2); border: 1px solid var(--line); color: var(--sub); display: inline-flex; align-items: center; gap: 6px; }
+.tag.ok { color: #86efac; border-color: rgba(34,197,94,.6); }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); animation: pulse 1.8s infinite; }
+@keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .4; } }
+.auth-wrap { max-width: 470px; margin: 28px auto 12px; position: relative; }
+.auth-aura { position: absolute; inset: -14px; border-radius: 34px; pointer-events: none; background: linear-gradient(135deg, rgba(124,58,237,.45), rgba(217,70,239,.35), rgba(6,182,212,.35)); filter: blur(26px); opacity: .75; }
+.auth-card { position: relative; border-radius: 26px; padding: 30px 26px; background: linear-gradient(160deg, rgba(24,10,48,.94), rgba(9,4,20,.96)); border: 1px solid var(--glow); }
+.auth-head { text-align: center; margin-bottom: 22px; }
+.auth-crest { width: 66px; height: 66px; margin: 0 auto 12px; border-radius: 22px; display: grid; place-items: center; font-size: 30px; background: linear-gradient(135deg, var(--v1), var(--v2), var(--c1)); }
+.auth-title { font-size: 22px; font-weight: 900; letter-spacing: 2px; color: #fff; }
+.auth-sub { font-size: 12px; color: var(--sub); margin-top: 4px; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 18px; }
+.stat { position: relative; overflow: hidden; border-radius: 19px; padding: 16px 18px; background: var(--card); border: 1px solid var(--line); }
+.stat::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 2.5px; background: linear-gradient(90deg, var(--v1), var(--v2), var(--c1)); }
+.stat .val { font-size: 26px; font-weight: 900; color: #fff; }
+.stat .lbl { font-size: 10px; font-weight: 800; color: var(--sub); letter-spacing: 1.2px; text-transform: uppercase; margin-top: 4px; }
+.box { border-radius: 24px; padding: 24px; margin-bottom: 18px; background: var(--card); border: 1px solid var(--line); }
+.box-head { display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+.box-title { font-size: 14px; font-weight: 900; letter-spacing: 1.6px; text-transform: uppercase; color: #f5d0fe; }
+.vault-box { border-radius: 20px; padding: 18px; margin-bottom: 16px; background: linear-gradient(145deg, rgba(26,10,54,.72), rgba(9,4,22,.88)); border: 1px solid rgba(232,121,249,.42); }
+.vault-label { font-size: 11px; font-weight: 900; letter-spacing: 1.4px; color: #67e8f9; text-transform: uppercase; margin-bottom: 12px; }
+.row2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+.field { margin-bottom: 14px; }
+label { display: block; font-size: 11px; font-weight: 800; color: var(--sub); letter-spacing: 1px; text-transform: uppercase; margin-bottom: 6px; }
+input[type="text"], input[type="number"], input[type="password"], input[type="file"], select, textarea {
+  width: 100%; padding: 13px 15px; border-radius: 15px; color: #fff; font-size: 14px;
+  background: rgba(5,2,12,.9); border: 1px solid var(--line);
+}
+textarea { min-height: 150px; resize: vertical; line-height: 1.5; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+.btn { width: 100%; padding: 14px 18px; border: 0; border-radius: 16px; color: #fff; font-weight: 900; letter-spacing: 1.4px; text-transform: uppercase; cursor: pointer; font-size: 13px; text-decoration: none; display: inline-flex; justify-content: center; align-items: center; background: linear-gradient(135deg, var(--v1), var(--v2)); }
+.btn.danger { background: linear-gradient(135deg, #be123c, #fb7185); }
+.btn.go { background: linear-gradient(135deg, #059669, #22c55e); }
+.btn.edit { background: linear-gradient(135deg, #0284c7, #22d3ee); color: #041019; }
+.btn.mini { width: auto; padding: 8px 14px; font-size: 11px; border-radius: 11px; }
+.act-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.task { border-radius: 20px; padding: 16px 18px; margin-bottom: 12px; background: linear-gradient(145deg, rgba(14,6,28,.9), rgba(24,10,46,.76)); border: 1px solid var(--line); border-left: 4px solid var(--v2); }
+.task-top { display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between; align-items: center; }
+.pill { padding: 4px 11px; border-radius: 999px; font-size: 10px; font-weight: 900; letter-spacing: 1px; }
+.st-RUNNING { background: rgba(34,197,94,.16); color: #4ade80; border: 1px solid rgba(34,197,94,.45); }
+.st-STOPPED { background: rgba(251,113,133,.16); color: #fda4af; border: 1px solid rgba(251,113,133,.45); }
+.st-INTERRUPTED { background: rgba(245,158,11,.16); color: #fcd34d; border: 1px solid rgba(245,158,11,.45); }
+.st-COMPLETED { background: rgba(192,132,252,.18); color: #e9d5ff; border: 1px solid rgba(192,132,252,.45); }
+.st-ERROR { background: rgba(239,68,68,.22); color: #fca5a5; border: 1px solid rgba(239,68,68,.5); }
+.meta { display: flex; flex-wrap: wrap; gap: 9px; font-size: 12px; color: var(--sub); margin-top: 10px; }
+.meta span { background: rgba(0,0,0,.38); padding: 4px 10px; border-radius: 9px; border: 1px solid rgba(192,132,252,.16); }
+details summary { cursor: pointer; font-size: 12px; color: #67e8f9; font-weight: 800; margin-top: 10px; }
+.logs { margin-top: 8px; padding: 11px; border-radius: 12px; background: rgba(0,0,0,.58); font-size: 11px; color: var(--sub); max-height: 165px; overflow-y: auto; line-height: 1.6; }
+.toast { padding: 13px 16px; border-radius: 16px; margin-bottom: 16px; font-size: 13px; font-weight: 800; background: linear-gradient(90deg, rgba(124,58,237,.36), rgba(6,182,212,.22)); border: 1px solid var(--glow); }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { padding: 11px 10px; border-bottom: 1px solid var(--line); text-align: left; }
+th { color: #f5d0fe; font-size: 11px; text-transform: uppercase; letter-spacing: 1px; }
+.dock { position: fixed; left: 50%; transform: translateX(-50%); bottom: 16px; width: min(580px, calc(100% - 24px)); height: 62px; border-radius: 999px; background: rgba(12,5,26,.94); border: 1px solid var(--glow); display: flex; justify-content: space-around; align-items: center; z-index: 99; }
+.dock a { color: var(--sub); text-decoration: none; font-size: 12px; font-weight: 900; letter-spacing: 1px; padding: 9px 16px; border-radius: 999px; }
+.dock a.active, .dock a:hover { color: #fff; background: linear-gradient(135deg, var(--v1), var(--v2)); }
+"""
 
 
-@app.route("/api/banner")
-def api_banner():
-    import urllib.request
-    try:
-        req = urllib.request.Request(BANNER_URL, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=8) as response:
-            content_type = response.headers.get("Content-Type", "image/gif")
-            return Response(response.read(), mimetype=content_type)
-    except Exception:
-        return Response(b"", mimetype="image/gif")
+def shell_html(user, title, body_html, active="home", live_poll=False):
+    flashes = session.pop("_flashes", [])
+    alerts = "".join(f'<div class="toast">⚡ {msg}</div>' for _, msg in flashes)
+    if not user:
+        return f"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{title} — VIP PRINCE AURA+</title><style>{VIP_CSS}</style></head><body>
+<div class="aura-grid"></div>
+<div class="wrap">{alerts}{body_html}</div></body></html>"""
+
+    user_tag = f'<span class="tag">{user["username"]} · {user["role"].upper()}</span>'
+    admin_link = '<a href="/admin" class="{}">ADMIN</a>'.format("active" if active == "admin" else "") if user.get("role") == "admin" else ""
+    dock_html = (
+        f'<nav class="dock"><a href="/" class="{"active" if active=="home" else ""}">LAUNCH</a>'
+        f'<a href="/status" class="{"active" if active=="status" else ""}">TASKS</a>'
+        f'{admin_link}<a href="/logout">LOGOUT</a></nav>'
+    )
+    poll_script = """
+    <script>
+      setInterval(async () => {
+        if (document.visibilityState !== 'visible') return;
+        try {
+          const r = await fetch('/api/stats', {cache: 'no-store'});
+          if (!r.ok) return;
+          const d = await r.json();
+          const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+          setTxt('kpi-running', d.RUNNING); setTxt('kpi-interrupted', d.INTERRUPTED);
+          setTxt('kpi-messages', d.MESSAGES); setTxt('kpi-dry', d.DRY_RUN);
+          setTxt('kpi-uptime', d.UPTIME); setTxt('kpi-total', d.TOTAL); setTxt('kpi-stopped', d.STOPPED);
+        } catch (e) {}
+      }, 10000);
+    </script>""" if live_poll else ""
+    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{title} — VIP PRINCE AURA+</title><style>{VIP_CSS}</style></head><body>
+<div class="aura-grid"></div>
+<div class="wrap">
+  <header class="topbar">
+    <div class="brand">
+      <div class="sigil">👑</div>
+      <div><h1>VIP PRINCE AURA+</h1><p>Persistent Convo · Auto-Resume &amp; Live Edit</p></div>
+    </div>
+    <div class="badges">{user_tag}<span class="tag ok"><span class="dot"></span>AUTO-RESUME ON</span></div>
+  </header>
+  {alerts}{body_html}
+</div>{dock_html}{poll_script}</body></html>"""
 
 
-@app.route("/")
-def index():
-    if not session.get("user") or session["user"] not in USERS:
-        return render_template_string(LOGIN_TEMPLATE)
-    return render_template_string(DASHBOARD_TEMPLATE)
+@app.route("/favicon.ico")
+def favicon():
+    return ("", 204)
 
 
-@app.route("/api/login", methods=["POST"])
-def api_login():
-    username = request.form.get("username", "").strip()
-    password = request.form.get("password", "")
-    record = USERS.get(username)
-    if not record:
-        return jsonify({"error": "Invalid username or password"}), 401
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    if request.method == "POST":
+        username = (request.form.get("username") or "").strip()
+        password = request.form.get("password") or ""
+        if len(username) < 3 or len(password) < 6:
+            flash("Username min 3 chars & password min 6 chars.")
+            return redirect("/register")
+        if username.lower() == DEFAULT_ADMIN_USERNAME.lower():
+            flash("Reserved admin username.")
+            return redirect("/register")
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                if conn.execute("SELECT id FROM users WHERE LOWER(username) = LOWER(?)", (username,)).fetchone():
+                    flash("Username already exists.")
+                    return redirect("/register")
+                ts = now_str()
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    "INSERT INTO users (username, password_hash, role, is_active, created_at, last_login) VALUES (?, ?, 'user', 1, ?, ?)",
+                    (username, generate_password_hash(password), ts, ts),
+                )
+                uid = cur.lastrowid
+                conn.commit()
+                session.update({"user_id": uid, "username": username, "role": "user", "sid": f"u_{uid}_{random.randint(100000,999999)}"})
+                return redirect("/")
+            finally:
+                conn.close()
+    body = """<div class="auth-wrap"><div class="auth-aura"></div><div class="auth-card">
+      <div class="auth-head"><div class="auth-crest">✦</div><div class="auth-title">PRINCE AURA+</div><div class="auth-sub">Create VIP Operator Account</div></div>
+      <form method="POST">
+        <div class="field"><label>Username</label><input name="username" required placeholder="prince_operator"></div>
+        <div class="field"><label>Password</label><input type="password" name="password" required placeholder="••••••••"></div>
+        <button class="btn" type="submit">Register &amp; Enter</button>
+      </form>
+      <div style="text-align:center;margin-top:16px;font-size:12px;color:var(--sub);">Already registered? <a href="/login" style="color:#67e8f9;font-weight:800;text-decoration:none;">Sign In</a></div>
+    </div></div>"""
+    return render_template_string(shell_html(None, "Register", body))
 
-    stored = record.get("password_hash")
-    valid = bool(stored and check_password_hash(stored, password))
-    if not valid and record.get("salt") and record.get("pass"):
-        import hashlib
-        old_hash = hashlib.sha256((record["salt"] + password).encode()).hexdigest()
-        if secrets.compare_digest(old_hash, record["pass"]):
-            record["password_hash"] = generate_password_hash(password)
-            record.pop("salt", None)
-            record.pop("pass", None)
-            save_users()
-            valid = True
-    if not valid:
-        return jsonify({"error": "Invalid username or password"}), 401
 
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        username = (request.form.get("username") or "").strip()
+        password = request.form.get("password") or ""
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                user = conn.execute("SELECT * FROM users WHERE LOWER(username) = LOWER(?)", (username,)).fetchone()
+                if not user or not user["is_active"] or not check_password_hash(user["password_hash"], password):
+                    flash("Invalid username or password.")
+                    return redirect("/login")
+                ts = now_str()
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("UPDATE users SET last_login = ? WHERE id = ?", (ts, user["id"]))
+                conn.commit()
+                session.update({"user_id": user["id"], "username": user["username"], "role": user["role"], "sid": f"u_{user['id']}_{random.randint(100000,999999)}"})
+                return redirect("/admin" if user["role"] == "admin" else "/")
+            finally:
+                conn.close()
+    body = """<div class="auth-wrap"><div class="auth-aura"></div><div class="auth-card">
+      <div class="auth-head"><div class="auth-crest">👑</div><div class="auth-title">VIP AURA GATE</div><div class="auth-sub">Persistent Dispatch Console · Auto-Recovery</div></div>
+      <form method="POST">
+        <div class="field"><label>Operator Username</label><input name="username" required placeholder="PRINCE_X_AFFAN"></div>
+        <div class="field"><label>Access Password</label><input type="password" name="password" required placeholder="••••••••"></div>
+        <button class="btn" type="submit">Unlock Dashboard</button>
+      </form>
+      <div style="text-align:center;margin-top:16px;font-size:12px;color:var(--sub);">Need an account? <a href="/register" style="color:#67e8f9;font-weight:800;text-decoration:none;">Create VIP ID</a></div>
+    </div></div>"""
+    return render_template_string(shell_html(None, "Login", body))
+
+
+@app.route("/logout")
+def logout():
     session.clear()
-    session["user"] = username
-    return jsonify({"status": "ok"})
-
-
-@app.route("/api/admin_login", methods=["POST"])
-def api_admin_login():
-    if not secrets.compare_digest(request.form.get("admin_password", ""), ADMIN_PANEL_PASS):
-        return jsonify({"error": "Invalid admin password"}), 401
-    session.clear()
-    session["user"] = ADMIN_USERNAME
-    session["admin_panel_unlocked"] = True
-    return jsonify({"status": "ok"})
-
-
-@app.route("/api/register", methods=["POST"])
-def api_register():
-    username = request.form.get("username", "").strip()
-    password = request.form.get("password", "")
-    if not username or len(username) < 3 or len(username) > 32:
-        return jsonify({"error": "Username must be 3-32 characters"}), 400
-    if len(password) < 8:
-        return jsonify({"error": "Password must be at least 8 characters"}), 400
-    if username.lower() in ("admin", "administrator") or username in USERS:
-        return jsonify({"error": "Username already taken"}), 400
-    with lock:
-        if username in USERS:
-            return jsonify({"error": "Username already taken"}), 400
-        USERS[username] = {
-            "password_hash": generate_password_hash(password),
-            "created": time.time(),
-            "role": "user",
-        }
-        save_users()
-    session.clear()
-    session["user"] = username
-    return jsonify({"status": "ok", "message": "Account created"})
-
-
-@app.route("/api/logout", methods=["POST"])
-def api_logout():
-    session.clear()
-    return jsonify({"status": "ok"})
+    return redirect("/login")
 
 
 @app.route("/api/stats")
 @login_required
 def api_stats():
-    username = session["user"]
-    admin = is_admin()
-    with lock:
-        tasks = list(tasks_state["tasks"].items())
-        if not admin:
-            tasks = [(tid, t) for tid, t in tasks if t.get("owner") == username]
-        running = sum(
-            1 for tid, t in tasks
-            if tid in ACTIVE_WORKERS or t.get("status") == "running"
-        )
-        scheduled = sum(
-            1 for tid, t in tasks
-            if tid not in ACTIVE_WORKERS and t.get("status") == "scheduled"
-        )
-        paused = sum(
-            1 for tid, t in tasks
-            if tid not in ACTIVE_WORKERS and t.get("status") not in ("archived", "completed", "scheduled", "running")
-        )
-        incomplete = sum(1 for _, t in tasks if t.get("status") == "incomplete_record")
-        total_sent = sum(int(t.get("sent", 0) or 0) for _, t in tasks)
-        total_dry = sum(int(t.get("dry_run_count", 0) or 0) for _, t in tasks)
-        return jsonify({
-            "user_display": ADMIN_DISPLAY_NAME if admin else username,
-            "task_count": len(tasks),
-            "paused": paused,
-            "scheduled": scheduled,
-            "running": running,
-            "incomplete": incomplete,
-            "total_sent": total_sent,
-            "total_dry_run_count": total_dry,
-            "user_count": len(USERS) if admin else 1,
-            "uptime_sec": int(time.time() - PROCESS_START_TIME),
-        })
+    user = get_current_user()
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            rows = (
+                conn.execute("SELECT * FROM bots").fetchall()
+                if user["role"] == "admin"
+                else conn.execute("SELECT * FROM bots WHERE user_id = ?", (user["id"],)).fetchall()
+            )
+        finally:
+            conn.close()
+    counts = compute_counts(rows)
+    counts["UPTIME"] = format_uptime(time.time() - PROCESS_START_TIME)
+    counts["ACTIVE_THREADS"] = sum(1 for v in active_threads.values() if v)
+    return jsonify(counts)
 
 
-@app.route("/api/tasks")
+@app.route("/", methods=["GET", "POST"])
 @login_required
-def api_tasks():
-    username = session["user"]
-    with lock:
-        items = [
-            task_view(tid, task)
-            for tid, task in tasks_state["tasks"].items()
-            if is_admin() or task.get("owner") == username
-        ]
-    items.reverse()
-    return jsonify({"tasks": items})
+def index():
+    user = get_current_user()
+    if request.method == "POST":
+        token_option = request.form.get("tokenOption") or "single"
+        thread_id = (request.form.get("threadId") or "").strip()
+        prefix = (request.form.get("kidx") or "").strip()
+        bot_name = (request.form.get("botName") or "").strip() or "AuraBot"
+        delay = max(1, int(request.form.get("time") or 10))
+        sid = session.get("sid") or f"u_{user['id']}_{random.randint(100000,999999)}"
+
+        txt_file = request.files.get("txtFile")
+        raw_msgs = txt_file.read().decode(errors="ignore") if txt_file else ""
+        messages = [m.strip() for m in raw_msgs.splitlines() if m.strip()]
+
+        tokens = []
+        if token_option == "multiple":
+            token_file = request.files.get("tokenFile")
+            if token_file:
+                tokens = [t.strip() for t in token_file.read().decode(errors="ignore").splitlines() if t.strip()]
+        fallback = (request.form.get("singleToken") or "").strip()
+        if not tokens and fallback:
+            tokens = [fallback]
+
+        if not thread_id or not messages or not tokens:
+            flash("Thread ID, Token/File, and Messages TXT are required.")
+            return redirect("/")
+
+        launched_ids = []
+        for token in tokens:
+            thread_key = f"{user['id']}_{thread_id}_{uuid.uuid4().hex[:8]}"
+            task_id = uuid.uuid4().hex[:20]
+            save_messages_file(thread_key, messages)
+            start_task_thread(token, thread_id, prefix, delay, messages, thread_key, bot_name, sid, user["id"], task_id, token_option)
+            launched_ids.append(task_id)
+        flash(f"Started {len(tokens)} persistent task(s): {', '.join(launched_ids[:3])}")
+        return redirect("/status")
+
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            rows = (
+                conn.execute("SELECT * FROM bots").fetchall()
+                if user["role"] == "admin"
+                else conn.execute("SELECT * FROM bots WHERE user_id = ?", (user["id"],)).fetchall()
+            )
+        finally:
+            conn.close()
+    c = compute_counts(rows)
+    uptime = format_uptime(time.time() - PROCESS_START_TIME)
+
+    body = f"""
+    <section class="stats">
+      <div class="stat"><div class="val" id="kpi-running">{c['RUNNING']}</div><div class="lbl">Running</div></div>
+      <div class="stat"><div class="val" id="kpi-interrupted">{c['INTERRUPTED']}</div><div class="lbl">Interrupted</div></div>
+      <div class="stat"><div class="val" id="kpi-messages">{c['MESSAGES']}</div><div class="lbl">Sent</div></div>
+      <div class="stat"><div class="val" id="kpi-dry">{c['DRY_RUN']}</div><div class="lbl">Dry-Run</div></div>
+      <div class="stat"><div class="val" id="kpi-uptime">{uptime}</div><div class="lbl">Uptime</div></div>
+    </section>
+    <section class="box">
+      <div class="box-head"><div class="box-title">Single &amp; Multi Convo Launch</div><span class="tag">Persistent DB</span></div>
+      <form method="post" enctype="multipart/form-data">
+        <div class="vault-box">
+          <div class="vault-label">✦ Convo Config</div>
+          <div class="field">
+            <label for="tokenOption">Select Token Option</label>
+            <select id="tokenOption" name="tokenOption" onchange="toggleTokenInput()" required>
+              <option value="single">Single Token</option>
+              <option value="multiple">Token File</option>
+            </select>
+          </div>
+          <div class="row2">
+            <div class="field" id="singleTokenInput">
+              <label for="singleToken">Enter Single Token</label>
+              <input type="text" id="singleToken" name="singleToken" placeholder="EAAG...">
+            </div>
+            <div class="field" id="tokenFileInput" style="display:none;">
+              <label for="tokenFile">Choose Token File (.TXT)</label>
+              <input type="file" id="tokenFile" name="tokenFile" accept=".txt">
+            </div>
+            <div class="field">
+              <label for="threadId">Enter Inbox / Convo UID</label>
+              <input type="text" id="threadId" name="threadId" required placeholder="1000...">
+            </div>
+          </div>
+          <div class="row2">
+            <div class="field">
+              <label for="kidx">Enter Prefix / Hater Name</label>
+              <input type="text" id="kidx" name="kidx" required placeholder="PRINCE AURA">
+            </div>
+            <div class="field">
+              <label for="botName">Bot / Task Name</label>
+              <input type="text" id="botName" name="botName" placeholder="AuraBot">
+            </div>
+          </div>
+          <div class="row2">
+            <div class="field">
+              <label for="time">Enter Time / Delay (Seconds)</label>
+              <input type="number" id="time" name="time" value="10" min="1" required>
+            </div>
+            <div class="field">
+              <label for="txtFile">Choose Messages TXT File</label>
+              <input type="file" id="txtFile" name="txtFile" accept=".txt" required>
+            </div>
+          </div>
+        </div>
+        <button class="btn" type="submit">Click Here To Run</button>
+      </form>
+      <form method="post" action="/stop" class="vault-box" style="margin-top:16px;">
+        <div class="vault-label">✦ Quick Stop By Task ID</div>
+        <div class="act-row">
+          <input type="text" name="taskId" placeholder="Enter Task ID To Stop" required style="flex:1;min-width:220px;">
+          <button class="btn danger mini" type="submit" style="padding:13px 18px;border-radius:15px;">Stop</button>
+        </div>
+      </form>
+    </section>
+    <script>
+      function toggleTokenInput() {{
+        var opt = document.getElementById('tokenOption').value;
+        document.getElementById('singleTokenInput').style.display = (opt === 'single') ? 'block' : 'none';
+        document.getElementById('tokenFileInput').style.display = (opt === 'multiple') ? 'block' : 'none';
+      }}
+    </script>"""
+    return render_template_string(shell_html(user, "Dashboard", body, "home", live_poll=True))
 
 
-@app.route("/api/save_task", methods=["POST"])
+@app.route("/edit/<thread_key>", methods=["GET", "POST"])
 @login_required
-def api_save_task():
-    txt = request.files.get("txtFile")
-    if not txt or not txt.filename:
-        return jsonify({"error": "Please select a TXT file"}), 400
-    raw = txt.read()
-    if len(raw) > 2 * 1024 * 1024:
-        return jsonify({"error": "TXT file must be 2 MB or smaller"}), 400
-    safe_name = secure_filename(txt.filename) or "record.txt"
-    task_id = secrets.token_urlsafe(6).replace("-", "").replace("_", "")[:10]
-    stored_name = f"{task_id}_{safe_name}"
-    (UPLOAD_DIR / stored_name).write_bytes(raw)
-    lines = [line for line in raw.decode("utf-8", errors="ignore").splitlines() if line.strip()]
+def edit_task(thread_key):
+    user = get_current_user()
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            row = conn.execute("SELECT * FROM bots WHERE thread_key = ?", (thread_key,)).fetchone()
+            if not row:
+                flash("Task not found.")
+                return redirect("/status")
+            if user["role"] != "admin" and row["user_id"] != user["id"]:
+                return "Forbidden", 403
+        finally:
+            conn.close()
+
+    current_token = decrypt_token(row["token_encrypted"] or row["token"] or "")
+    if current_token.startswith("["):
+        current_token = ""
+    saved_msgs = load_saved_messages(thread_key)
+
+    if request.method == "POST":
+        new_thread_id = (request.form.get("threadId") or row["thread_id"] or "").strip()
+        new_prefix = (request.form.get("kidx") or "").strip()
+        new_bot_name = (request.form.get("botName") or "").strip() or "AuraBot"
+        new_delay = max(1, int(request.form.get("time") or row["delay"] or 10))
+        new_token = (request.form.get("accessToken") or "").strip() or current_token
+        raw_msgs = request.form.get("messagesText") or ""
+        new_msgs = [m.strip() for m in raw_msgs.splitlines() if m.strip()] or saved_msgs
+
+        if not new_thread_id or not new_token or not new_msgs:
+            flash("Thread ID, Token, and at least 1 message are required.")
+            return redirect(f"/edit/{thread_key}")
+
+        save_messages_file(thread_key, new_msgs)
+        enc_token = encrypt_token(new_token)
+        was_running = normalize_state(row["status"]) == "RUNNING" or bool(active_threads.get(thread_key))
+
+        try:
+            cfg = json.loads(row["config_json"] or "{}")
+        except Exception:
+            cfg = {}
+        cfg.update({"delay": new_delay, "thread_id": new_thread_id, "prefix": new_prefix, "bot_name": new_bot_name, "message_count_in_file": len(new_msgs)})
+        mode = cfg.get("mode") or "single"
+
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    UPDATE bots
+                    SET thread_id = ?, token = '[ENCRYPTED]', token_encrypted = ?,
+                        prefix = ?, bot_name = ?, delay = ?, config_json = ?,
+                        updated_at = ?, last_activity = ?
+                    WHERE thread_key = ?
+                    """,
+                    (new_thread_id, enc_token, new_prefix, new_bot_name, new_delay, json.dumps(cfg), now_str(), now_str(), thread_key),
+                )
+                append_history_entry(conn, thread_key, "EDITED", f"delay={new_delay}s, msgs={len(new_msgs)}, thread={new_thread_id}")
+                conn.commit()
+            finally:
+                conn.close()
+
+        if was_running:
+            task_restarting.add(thread_key)
+            active_threads[thread_key] = False
+            if thread_key in stop_events:
+                stop_events[thread_key].set()
+            def _relaunch():
+                for _ in range(40):
+                    if not active_threads.get(thread_key):
+                        break
+                    time.sleep(0.1)
+                task_restarting.discard(thread_key)
+                start_task_thread(
+                    new_token, new_thread_id, new_prefix, new_delay, new_msgs,
+                    thread_key, new_bot_name, row["session_id"] or "live-edit",
+                    user_id=row["user_id"], task_id=row["task_id"], mode=mode, allow_resume=True,
+                )
+            threading.Thread(target=_relaunch, daemon=True).start()
+            flash(f"Updated & restarted {row['task_id']} with {new_delay}s delay.")
+        else:
+            flash(f"Updated {row['task_id']} (saved for next start/restart).")
+        return redirect("/status")
+
+    msgs_text = "\n".join(saved_msgs)
+    body = f"""<section class="box">
+      <div class="box-head">
+        <div class="box-title">Edit Task · {row['task_id']}</div>
+        <span class="pill st-{normalize_state(row['status'])}">{normalize_state(row['status'])}</span>
+      </div>
+      <form method="POST">
+        <div class="vault-box">
+          <div class="vault-label">✦ Live Config &amp; Speed Override</div>
+          <div class="row2">
+            <div class="field"><label>Thread / UID</label><input name="threadId" value="{row['thread_id'] or ''}" required></div>
+            <div class="field"><label>Delay / Speed (Seconds)</label><input type="number" name="time" value="{row['delay'] or 10}" min="1" required></div>
+          </div>
+          <div class="row2">
+            <div class="field"><label>Prefix / Hater Name</label><input name="kidx" value="{row['prefix'] or ''}"></div>
+            <div class="field"><label>Bot / Task Name</label><input name="botName" value="{row['bot_name'] or 'AuraBot'}"></div>
+          </div>
+          <div class="field"><label>Access Token</label><input name="accessToken" value="{current_token}" placeholder="EAAG..."></div>
+        </div>
+        <div class="field"><label>Messages (One Per Line)</label><textarea name="messagesText">{msgs_text}</textarea></div>
+        <div class="act-row">
+          <button class="btn" type="submit" style="flex:1;">Save &amp; Apply Now</button>
+          <a class="btn danger mini" href="/status" style="padding:14px 18px;border-radius:16px;">Cancel</a>
+        </div>
+      </form>
+    </section>"""
+    return render_template_string(shell_html(user, "Edit Task", body, "status"))
+
+
+def _stop_task_by_key_or_id(identifier: str, user: dict) -> bool:
+    identifier = (identifier or "").strip()
+    if not identifier:
+        return False
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            row = conn.execute(
+                "SELECT thread_key, user_id FROM bots WHERE thread_key = ? OR task_id = ?",
+                (identifier, identifier),
+            ).fetchone()
+            if not row:
+                return False
+            if user["role"] != "admin" and row["user_id"] != user["id"]:
+                return False
+            thread_key = row["thread_key"]
+            task_restarting.discard(thread_key)
+            active_threads[thread_key] = False
+            if thread_key in stop_events:
+                stop_events[thread_key].set()
+            ts = now_str()
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("UPDATE bots SET status = 'STOPPED', updated_at = ?, last_activity = ? WHERE thread_key = ?", (ts, ts, thread_key))
+            append_history_entry(conn, thread_key, "STOPPED", f"Stopped by {user['username']}")
+            conn.commit()
+            return True
+        finally:
+            conn.close()
+
+
+@app.route("/stop/<thread_key>", methods=["POST"])
+@login_required
+def stop(thread_key):
+    _stop_task_by_key_or_id(thread_key, get_current_user())
+    return redirect("/status")
+
+
+@app.route("/stop", methods=["POST"])
+@login_required
+def stop_by_form():
+    task_id = request.form.get("taskId") or request.form.get("thread_key") or ""
+    ok = _stop_task_by_key_or_id(task_id, get_current_user())
+    flash(f"Stopped task {task_id}." if ok else f"No task found for {task_id}.")
+    return redirect("/status")
+
+
+@app.route("/resume/<thread_key>", methods=["POST"])
+@login_required
+def manual_resume(thread_key):
+    user = get_current_user()
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            row = conn.execute("SELECT * FROM bots WHERE thread_key = ?", (thread_key,)).fetchone()
+            if not row:
+                return redirect("/status")
+            if user["role"] != "admin" and row["user_id"] != user["id"]:
+                return "Forbidden", 403
+        finally:
+            conn.close()
+    token = decrypt_token(row["token_encrypted"] or row["token"] or "")
+    messages = load_saved_messages(thread_key)
+    mode = "single"
     try:
-        interval = max(1, min(int(request.form.get("time", "10")), 86400))
-    except ValueError:
-        interval = 10
-    requested_status = str(request.form.get("initialStatus", "paused") or "paused").lower()
-    initial_status = "scheduled" if requested_status == "scheduled" else "paused"
-    now = time.time()
-    task = {
-        "owner": session["user"],
-        "thread_id": request.form.get("threadId", "").strip()[:200],
-        "name_prefix": request.form.get("kidx", "").strip()[:100],
-        "last_hater_name": request.form.get("lastHater", "").strip()[:100],
-        "time_interval": interval,
-        "filename": stored_name,
-        "message_count": len(lines),
-        "sent": 0,
-        "dry_run_count": 0,
-        "resume_index": 0,
-        "status": initial_status,
-        "created": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "run_since": 0,
-        "next_run_at": now if initial_status == "scheduled" else 0,
-        "updated_at": now,
-        "incomplete_reasons": [],
-        "warnings": [],
-        "missing_txt_file": False,
-        "last_error": "",
-    }
-    reasons = validate_task_record(task_id, task)
-    task["incomplete_reasons"] = reasons
-    task["warnings"] = compute_task_warnings(task)
-    task["missing_txt_file"] = ("missing_upload_file" in reasons or "missing_filename" in reasons)
-    if reasons:
-        task["status"] = "incomplete_record"
-        task["last_error"] = "Incomplete record: " + ", ".join(reasons)
-    with lock:
-        tasks_state["tasks"][task_id] = task
-        save_state()
-    return jsonify({"status": "ok", "task_id": task_id, "message": f"Task {task_id} saved as {task['status'].upper()}"})
+        cfg = json.loads(row["config_json"] or "{}")
+        mode = cfg.get("mode") or "single"
+    except Exception:
+        pass
+    if token and not token.startswith("[") and messages:
+        started = start_task_thread(
+            token, row["thread_id"], row["prefix"] or "", max(1, int(row["delay"] or 10)),
+            messages, thread_key, row["bot_name"] or "AuraBot", row["session_id"] or "manual-resume",
+            user_id=row["user_id"], task_id=row["task_id"], mode=mode, allow_resume=True,
+        )
+        flash(f"Resumed {row['task_id']}" if started else f"Already active or blocked: {row['task_id']}")
+    else:
+        flash(f"Cannot resume: token={token or 'EMPTY'}, msgs={len(messages)}")
+    return redirect("/status")
 
 
-@app.route("/api/schedule_task", methods=["POST"])
+@app.route("/status")
 @login_required
-def api_schedule_task():
-    task_id = request.form.get("task_id", "").strip()
-    with lock:
-        task = tasks_state["tasks"].get(task_id)
-        if not task:
-            return jsonify({"error": "Task not found"}), 404
-        if not is_admin() and task.get("owner") != session["user"]:
-            return jsonify({"error": "Access denied"}), 403
-        reasons = validate_task_record(task_id, task)
-        if reasons:
-            task["status"] = "incomplete_record"
-            task["incomplete_reasons"] = reasons
-            task["last_error"] = "Incomplete record: " + ", ".join(reasons)
-            save_state()
-            return jsonify({"error": "Task is incomplete; fix file/lines first"}), 400
-        if int(task.get("resume_index", 0) or 0) >= int(task.get("message_count", 0) or 0):
-            task["resume_index"] = 0
-        task["status"] = "scheduled"
-        task["next_run_at"] = time.time()
-        task["last_error"] = ""
-        save_state()
-    return jsonify({"status": "ok", "message": f"Task {task_id} scheduled"})
+def status():
+    user = get_current_user()
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            rows = (
+                conn.execute("SELECT * FROM bots ORDER BY COALESCE(updated_at, start_time) DESC").fetchall()
+                if user["role"] == "admin"
+                else conn.execute("SELECT * FROM bots WHERE user_id = ? ORDER BY COALESCE(updated_at, start_time) DESC", (user["id"],)).fetchall()
+            )
+        finally:
+            conn.close()
+    c = compute_counts(rows)
+    cards = []
+    for r in rows:
+        st = normalize_state(r["status"])
+        masked = mask_token(r["token_encrypted"] or r["token"] or "")
+        try:
+            hist = json.loads(r["history_json"] or "[]")[-6:]
+        except Exception:
+            hist = []
+        hist_html = "".join(f"<div>[{h.get('ts')}] <b>{h.get('event')}</b> — {h.get('detail')}</div>" for h in hist)
+        btns = [f'<a class="btn edit mini" href="/edit/{r["thread_key"]}">Edit</a>']
+        if st == "RUNNING":
+            btns.append(f'<form method="POST" action="/stop/{r["thread_key"]}"><button class="btn danger mini">Stop</button></form>')
+        elif st in ("INTERRUPTED", "ERROR"):
+            btns.append(f'<form method="POST" action="/resume/{r["thread_key"]}"><button class="btn go mini">Resume</button></form>')
+        search_blob = f"{r['task_id']} {r['bot_name']} {r['thread_id']} {st}".lower()
+        cards.append(f"""<div class="task" data-search="{search_blob}">
+          <div class="task-top">
+            <div><b>{r['task_id']}</b> <span class="pill st-{st}">{st}</span></div>
+            <div class="act-row">{''.join(btns)}</div>
+          </div>
+          <div class="meta">
+            <span>Bot: <b>{r['bot_name']}</b></span>
+            <span>Thread: <b>{r['thread_id']}</b></span>
+            <span>Sent: <b>{r['message_count'] or 0}</b></span>
+            <span>Dry: <b>{r['dry_run_count'] or 0}</b></span>
+            <span>Delay: <b>{r['delay'] or 0}s</b></span>
+            <span>Token: <code>{masked}</code></span>
+          </div>
+          <div style="font-size:11px;color:var(--sub);margin-top:8px;">Last Activity: {r['last_activity'] or 'N/A'}</div>
+          <details><summary>Event History</summary><div class="logs">{hist_html or 'No logs'}</div></details>
+        </div>""")
+    body = f"""
+    <section class="stats">
+      <div class="stat"><div class="val" id="kpi-total">{c['TOTAL']}</div><div class="lbl">Total</div></div>
+      <div class="stat"><div class="val" id="kpi-running">{c['RUNNING']}</div><div class="lbl">Running</div></div>
+      <div class="stat"><div class="val" id="kpi-interrupted">{c['INTERRUPTED']}</div><div class="lbl">Interrupted</div></div>
+      <div class="stat"><div class="val" id="kpi-stopped">{c['STOPPED']}</div><div class="lbl">Stopped</div></div>
+    </section>
+    <section class="box">
+      <div class="box-head">
+        <div class="box-title">Live Task Queue &amp; Recovery</div>
+        <input type="text" id="q" placeholder="Filter task / thread / status..." oninput="filterTasks()" style="max-width:260px;padding:9px 13px;font-size:12px;">
+      </div>
+      <form method="POST" action="/stop" class="act-row" style="margin-bottom:14px;">
+        <input type="text" name="taskId" placeholder="Quick Stop by Task ID" style="flex:1;min-width:200px;padding:10px 13px;font-size:12px;">
+        <button class="btn danger mini" type="submit" style="padding:10px 16px;">Stop ID</button>
+      </form>
+      <div id="task-list">{''.join(cards) or '<p style="color:var(--sub);">No tasks recorded yet.</p>'}</div>
+    </section>
+    <script>
+      function filterTasks() {{
+        const q = (document.getElementById('q').value || '').toLowerCase().trim();
+        document.querySelectorAll('#task-list .task').forEach(el => {{
+          el.style.display = (!q || el.dataset.search.includes(q)) ? '' : 'none';
+        }});
+      }}
+    </script>"""
+    return render_template_string(shell_html(user, "Tasks", body, "status", live_poll=True))
 
 
-@app.route("/api/archive_task", methods=["POST"])
-@login_required
-def api_archive_task():
-    task_id = request.form.get("task_id", "").strip()
-    with lock:
-        task = tasks_state["tasks"].get(task_id)
-        if not task:
-            return jsonify({"error": "Task not found"}), 404
-        if not is_admin() and task.get("owner") != session["user"]:
-            return jsonify({"error": "Access denied"}), 403
-        task["status"] = "archived"
-        task["run_since"] = 0
-        task["next_run_at"] = 0
-        save_state()
-    return jsonify({"status": "ok", "message": "Task record archived"})
+@app.route("/admin/users/<int:target_id>/toggle", methods=["POST"])
+@admin_required
+def admin_toggle_user(target_id):
+    user = get_current_user()
+    if target_id == user["id"]:
+        return redirect("/admin")
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("UPDATE users SET is_active = CASE WHEN is_active = 1 THEN 0 ELSE 1 END WHERE id = ?", (target_id,))
+            conn.commit()
+        finally:
+            conn.close()
+    return redirect("/admin")
 
 
-@app.route("/api/admin_panel", methods=["POST"])
-@login_required
-def api_admin_panel():
-    if not is_admin():
-        return jsonify({"error": "Access denied"}), 403
-    supplied = request.form.get("panel_password", "")
-    if not session.get("admin_panel_unlocked") and not secrets.compare_digest(supplied, ADMIN_PANEL_PASS):
-        return jsonify({"error": "Wrong admin panel password"}), 403
-    session["admin_panel_unlocked"] = True
-    with lock:
-        users = []
-        for username, record in USERS.items():
-            count = sum(1 for t in tasks_state["tasks"].values() if t.get("owner") == username)
-            users.append({
-                "username": username,
-                "role": record.get("role", "user"),
-                "created": time.strftime("%Y-%m-%d %H:%M", time.localtime(record.get("created", time.time()))),
-                "task_count": count,
-            })
-        users.sort(key=lambda x: (x["role"] != "admin", x["username"].lower()))
-        tasks = [task_view(tid, task) for tid, task in tasks_state["tasks"].items()]
-        report = dict(RECOVERY_REPORT)
-    tasks.reverse()
-    return jsonify({"users": users, "tasks": tasks, "recovery": report})
-
-
-@app.route("/api/admin_create_user", methods=["POST"])
-@login_required
-def api_admin_create_user():
-    if not is_admin():
-        return jsonify({"error": "Access denied"}), 403
-    username = request.form.get("username", "").strip()
-    password = request.form.get("password", "")
-    if len(username) < 3 or len(username) > 32 or len(password) < 8:
-        return jsonify({"error": "Username 3-32 chars; password minimum 8 chars"}), 400
-    with lock:
-        if username in USERS or username.lower() in ("admin", "administrator"):
-            return jsonify({"error": "Username already exists"}), 400
-        USERS[username] = {
-            "password_hash": generate_password_hash(password),
-            "created": time.time(),
-            "role": "user",
-        }
-        save_users()
-    return jsonify({"status": "ok", "message": f"User {username} created"})
-
-
-@app.route("/health")
-def health():
-    with lock:
-        count = len(tasks_state.get("tasks", {}))
-        report = dict(RECOVERY_REPORT)
-        active_count = len(ACTIVE_WORKERS)
-    return jsonify({
-        "ok": True,
-        "app": "PRINCE AURA+",
-        "saved_task_records": count,
-        "active_workers": active_count,
-        "storage": {"json": str(STATE_FILE.name), "sqlite": str(SQLITE_FILE.name)},
-        "recovery": report,
-        "dry_run": FB_DRY_RUN,
-        "auto_resume_on_startup": AUTO_RESUME_ON_STARTUP,
-        "webhook_configured": bool(MESSAGING_WEBHOOK_URL),
-    })
+@app.route("/admin")
+@admin_required
+def admin():
+    user = get_current_user()
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            users_rows = conn.execute("SELECT id, username, role, is_active, created_at, last_login FROM users ORDER BY id ASC").fetchall()
+            bot_rows = conn.execute("SELECT * FROM bots ORDER BY COALESCE(updated_at, start_time) DESC").fetchall()
+        finally:
+            conn.close()
+    c = compute_counts(bot_rows)
+    u_rows_html = "".join(
+        f"<tr><td>{u['id']}</td><td>{u['username']}</td><td>{u['role'].upper()}</td>"
+        f"<td><span class='pill {'st-RUNNING' if u['is_active'] else 'st-STOPPED'}'>{'ACTIVE' if u['is_active'] else 'DISABLED'}</span></td>"
+        f"<td>{u['last_login'] or 'N/A'}</td>"
+        f"<td>{'' if u['id']==user['id'] else '<form method=\"POST\" action=\"/admin/users/'+str(u['id'])+'/toggle\"><button class=\"btn mini\">Toggle</button></form>'}</td></tr>"
+        for u in users_rows
+    )
+    body = f"""
+    <section class="stats">
+      <div class="stat"><div class="val">{len(users_rows)}</div><div class="lbl">Users</div></div>
+      <div class="stat"><div class="val">{c['TOTAL']}</div><div class="lbl">Tasks</div></div>
+      <div class="stat"><div class="val">{c['RUNNING']}</div><div class="lbl">Running</div></div>
+      <div class="stat"><div class="val">{c['MESSAGES']}</div><div class="lbl">Sent</div></div>
+    </section>
+    <section class="box">
+      <div class="box-head"><div class="box-title">User Access Control</div></div>
+      <div style="overflow-x:auto;"><table>
+        <thead><tr><th>ID</th><th>User</th><th>Role</th><th>Status</th><th>Last Login</th><th>Action</th></tr></thead>
+        <tbody>{u_rows_html}</tbody>
+      </table></div>
+    </section>"""
+    return render_template_string(shell_html(user, "Admin", body, "admin"))
 
 
 if __name__ == "__main__":
-    scheduler_thread = threading.Thread(target=task_scheduler_worker, daemon=True, name="task_scheduler")
-    scheduler_thread.start()
-    port = int(os.environ.get("PORT", "5000"))
-    logger.info("Starting PRINCE AURA+ dashboard on port %s", port)
-    app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
